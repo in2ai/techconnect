@@ -4,7 +4,7 @@ Estado real del servidor de producción de TechConnect y de todo lo que se ha ca
 
 > Aquí no hay contraseñas ni secretos. Las credenciales de la aplicación están en `/opt/techconnect/.env.docker` (permisos `600`, solo `marcos`) y deben guardarse en el gestor de contraseñas.
 
-Última actualización: 2026-11-25 (v1.1.0; certificado de CA-RYC instalado).
+Última actualización: 2026-12-01 (v1.1.0; acceso HTTPS por la VPN abierto).
 
 ---
 
@@ -21,7 +21,7 @@ Estado real del servidor de producción de TechConnect y de todo lo que se ha ca
 | Docker | Engine 29.10.0 · Compose 5.7.2 · containerd 2.4.2 (almacén de imágenes de containerd) |
 | Versión desplegada | `v1.1.0` (`/opt/techconnect/VERSION`) |
 | Fecha del despliegue | 2026-11-19 |
-| URL de la aplicación | `https://techconnect.ryc/` (certificado de CA-RYC, de confianza en los puestos corporativos del hospital). Desde las redes de usuarios del hospital ya hay acceso; desde la VPN solo SSH (túnel) hasta que se amplíe el GAR (ver [pendientes](#6-pendiente)) |
+| URL de la aplicación | `https://techconnect.ryc/` (certificado de CA-RYC, de confianza en los puestos corporativos del hospital). Accesible desde las redes de usuarios del hospital y desde la VPN dinámica (TCP 22, 80 y 443). Fuera de los puestos corporativos hay que importar el certificado de CA-RYC como raíz de confianza y que el navegador use el DNS de la VPN (sin DNS seguro/DoH para `.ryc`) |
 | Nombres DNS (servidores `.ryc` de Sistemas) | `hrcbiomodelos.ryc` (registro A → `10.196.58.23`), `in2aihrc01.ryc` (alias para Sistemas), `techconnect.ryc` (alias funcional de la aplicación, CNAME). Búsqueda DNS del servidor: `salud.madrid.org`; servidores `10.128.66.28`, `10.128.4.45` |
 | Ubicación de los backups | `/data/backups/techconnect` (en el propio servidor; copia externa pendiente) |
 | Contacto de Sistemas | Informática GAE Ramón y Cajal Área 4 |
@@ -76,17 +76,17 @@ No se ha instalado ningún paquete del sistema: HTTPS lo hace un contenedor Ngin
 
 Comprobado: los cuatro contenedores sanos; `http://` redirige a `https://`; `/` redirige a `/es/` o `/en/`; `/api/health` responde por HTTPS; login del administrador correcto con cookie `Secure`; la web sigue llegando a la API después de recrear el contenedor `api`.
 
-### Cómo entrar ahora
+### Cómo entrar
 
-Los firewalls de red todavía no dejan llegar a 80/443 desde los PC ni desde la VPN (solo SSH). Mientras tanto, por túnel:
+`https://techconnect.ryc/` desde la red del hospital o con la VPN conectada.
 
-```bash
-ssh -L 8443:127.0.0.1:443 marcos@10.196.58.23
-```
+En un equipo que no sea corporativo del hospital:
 
-Con esa sesión abierta: `https://localhost:8443/` en el navegador (aceptar el aviso del certificado temporal).
+- Importar `ca_ryc-public_cert-2.pem` (certificado de CA-RYC; huella SHA-1 `51029834CFE205F75CB31806BF9673AB049E855A`) en *Entidades de certificación raíz de confianza* del usuario.
+- Si el navegador da `ERR_NAME_NOT_RESOLVED` aunque `nslookup techconnect.ryc` funcione, es el DNS seguro (DoH) del navegador: desactivarlo en Chrome/Edge, o en Firefox añadir `ryc` a `network.trr.excluded-domains`.
+- `curl` en Windows (Schannel) falla con `CERT_TRUST_REVOCATION_STATUS_UNKNOWN` porque el certificado no publica CRL: usar `--ssl-no-revoke`. Los navegadores no se ven afectados.
 
-Cuando Sistemas abra los puertos: `https://10.196.58.23/` (con aviso mientras el certificado sea autofirmado) y, con DNS y certificado del hospital, `https://<nombre-dns>/`.
+Alternativa sin VPN ampliada: `ssh -N -L 8443:127.0.0.1:443 marcos@10.196.58.23` y `https://localhost:8443/` (con aviso de nombre).
 
 ---
 
@@ -113,6 +113,7 @@ Cuando Sistemas abra los puertos: `https://10.196.58.23/` (con aviso mientras el
 | 2026-11-19 | `v1.1.0` | Actualización con el procedimiento de la guía (sección 9, sin git): backup previo, código nuevo con finales LF, `.env.docker` y `backup.sh` conservados, `up -d --build` y `tls` recreado. Verificado: HTTPS, login, datos intactos, backup |
 | 2026-11-20 | `v1.1.0` | Sistemas confirma DNS (`techconnect.ryc`) y acceso abierto desde las redes de usuarios. Generadas en el servidor la clave y la CSR para CA-RYC |
 | 2026-11-25 | `v1.1.0` | Instalado el certificado firmado por CA-RYC (verificado contra la CA y contra la clave) y reiniciado `tls`. Comprobado desde el servidor: `https://techconnect.ryc/` y `/api/health` con verificación TLS correcta, `http://` redirige a `https://` |
+| 2026-12-01 | `v1.1.0` | Sistemas amplía la VPN dinámica a TCP 80 y 443. Comprobado desde la VPN: `http://` redirige a `https://`, `/es/` y `/api/health` responden 200 con el certificado de CA-RYC |
 
 Añade una fila en cada actualización, cambio de configuración o restauración.
 
@@ -125,7 +126,7 @@ Bloqueado por Sistemas:
 - [x] **Nombre DNS interno**: `techconnect.ryc` (2026-11-20).
 - [x] **Acceso desde las redes de usuarios del hospital**: ya permitido por defecto en los firewalls perimetrales.
 - [x] **Certificado TLS de CA-RYC**: instalado el 2026-11-25.
-- [ ] **Acceso por la VPN a 443 y 80**: hay que pedir la ampliación de destinos del Grupo de Acceso Remoto (GAR) rellenando de nuevo el formulario de acceso a la VPN, solo los Anexos I (modificación, datos y firma del responsable de la empresa) y IV (una línea por destino: `10.196.58.23` TCP `443` y `10.196.58.23` TCP `80`).
+- [x] **Acceso por la VPN a 443 y 80**: ampliado el Grupo de Acceso Remoto (GAR) tras el formulario (Anexos I y IV); comprobado el 2026-12-01.
 - [ ] **Servidor NTP** para `chronyd` (ahora parado y el reloj sin sincronizar).
 - [ ] **Destino para la copia externa de backups** y activar el `rsync` de `backup.sh`.
 - [ ] **Arreglar `dnf`** (no bloquea la aplicación, pero sin él no hay parches de seguridad del sistema): proxy `172.22.201.205:8080` sin respuesta y `subscription.rhsm.redhat.com` bloqueado.
