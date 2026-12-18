@@ -1,129 +1,567 @@
-# Despliegue de TechConnect en producción (servidores internos del hospital)
+# TechConnect en el Hospital Ramón y Cajal (servidor HRCBIOMODELOS)
 
-Guía paso a paso para desplegar TechConnect en un servidor Linux de la red interna del hospital. Está pensada para producción: la aplicación guarda **datos clínicos de pacientes**, así que la seguridad, las copias de seguridad y el control de versiones no son opcionales.
+Todo lo necesario para usar, mantener y, si hiciera falta, volver a montar TechConnect en el servidor del hospital: cómo está instalado, cómo se entra, cómo se gestionan usuarios y copias de seguridad, cómo se actualiza y qué queda pendiente.
 
-> Donde veas valores de ejemplo (`techconnect.hospital.local`, `/opt/techconnect`, `proxy.hospital.local:8080`…), sustitúyelos por los reales que te dé el departamento de Sistemas del hospital.
+> Aquí no hay contraseñas. Las de la aplicación están en `/opt/techconnect/.env.docker` en el servidor (solo puede leerlo `marcos`) y deben guardarse en el gestor de contraseñas. La aplicación guarda **datos de salud de pacientes**: no compartas contraseñas por correo ni chat.
+
+Última actualización: 2026-12-18 (v1.1.0).
 
 ---
 
-## 1. Qué se despliega
+## 1. Resumen
 
-El despliegue usa Docker Compose con tres contenedores, definidos en [compose.yaml](../compose.yaml):
+| Dato | Valor |
+| --- | --- |
+| Dirección de la aplicación | **https://techconnect.ryc/** |
+| Servidor | `HRCBIOMODELOS`, IP `10.196.58.23` (RHEL 9.7, 2 vCPU, 3,6 GB RAM) |
+| Versión instalada | `v1.1.0` (fichero `/opt/techconnect/VERSION`) |
+| Carpeta de la aplicación | `/opt/techconnect` |
+| Usuario para administrar el servidor | `marcos` (por SSH, con clave) |
+| Copias de seguridad | Cada noche a las 02:30 en `/data/backups/techconnect`, se guardan 30 días |
+| Certificado HTTPS | Emitido por la CA del hospital (CA-RYC). **Renovar antes del 2032-06-26** |
+| Contacto de Sistemas | Informática GAE Ramón y Cajal Área 4 |
+| Contacto técnico de in2ai | Marcos Javier Magni Mattoni |
+
+La aplicación funciona con Docker, dividida en cuatro contenedores que arrancan solos (también después de reiniciar el servidor):
 
 ```text
- Usuarios (navegador, red del hospital)
-        │  HTTPS :443
-        ▼
- ┌──────────────────────────────┐
- │ Nginx con HTTPS              │  ← termina TLS con el certificado del hospital
- │ (en el servidor o en Docker) │
- └──────────────┬───────────────┘
-                │  HTTP 127.0.0.1:8080 (solo accesible desde el propio servidor)
- ┌──────────────▼───────────────────────────────────────────────┐
- │ Docker Compose                                               │
- │  web  (Nginx + Angular)  → sirve /en/ y /es/, proxy de /api  │
- │  api  (FastAPI/uvicorn)  → puerto 8000, solo red interna     │
- │  db   (PostgreSQL 17)    → puerto 5432, solo red interna     │
- │        └─ volumen persistente: postgres-data                 │
- └──────────────────────────────────────────────────────────────┘
+ Navegador ──HTTPS──▶ tls ──▶ web ──▶ api ──▶ db
+                     (puerta    (pantallas) (lógica)  (base de datos,
+                      con candado)                     volumen postgres-data)
 ```
 
-- Solo el contenedor `web` publica un puerto, y únicamente en `127.0.0.1`. La API y la base de datos **no** son accesibles desde fuera de Docker.
-- Si no se puede instalar Nginx en el servidor, el Nginx con HTTPS va también en Docker: un cuarto contenedor `tls` que publica 80 y 443 ([sección 6A](#6a-nginx-dentro-de-docker-recomendada)).
-- Toda la información vive en el volumen Docker `techconnect_postgres-data`. No hay ficheros subidos en disco: las importaciones Excel/CSV se procesan y se guardan en la base de datos.
-- Las tablas se crean automáticamente al arrancar la API (no hay sistema de migraciones; ver [sección 9](#9-actualizar-a-una-nueva-versión)).
-
-Ficheros relevantes del repositorio:
-
-| Fichero | Para qué sirve |
+| Contenedor | Qué hace |
 | --- | --- |
-| [compose.yaml](../compose.yaml) | Definición de los tres servicios |
-| [docker/api.Dockerfile](../docker/api.Dockerfile) | Imagen de la API (Python 3.14 + uv) |
-| [docker/web.Dockerfile](../docker/web.Dockerfile) | Compila Angular y lo sirve con Nginx |
-| [docker/nginx/default.conf](../docker/nginx/default.conf) | Nginx interno: idiomas, SPA y proxy `/api` |
-| [compose.tls.yaml](../compose.tls.yaml) + [docker/nginx/tls.conf](../docker/nginx/tls.conf) | Contenedor `tls` opcional: HTTPS sin instalar Nginx en el servidor |
-| [.env.docker.example](../.env.docker.example) | Plantilla de variables de entorno |
-| [docs/examples/techconnect.nginx.site.conf](examples/techconnect.nginx.site.conf) | Ejemplo de Nginx del host (versión VPS con Let's Encrypt) |
+| `tls` | Recibe las visitas por los puertos 80 y 443 y las cifra con el certificado del hospital. El 80 solo redirige a HTTPS |
+| `web` | Las pantallas de la aplicación (español e inglés) |
+| `api` | La lógica: lee y escribe en la base de datos |
+| `db` | PostgreSQL. Todos los datos están en el volumen `techconnect_postgres-data`, en el disco de datos |
+
+Desde fuera solo se puede llegar a `tls` (80/443) y a SSH (22). La base de datos y la API no son accesibles desde la red.
 
 ---
 
-## 2. Antes de empezar: qué pedir a Sistemas del hospital
+## 2. Entrar en la aplicación
 
-Resuelve esto **antes** del día del despliegue; casi todos los bloqueos vienen de aquí.
+**Desde un ordenador del hospital:** abrir **https://techconnect.ryc/**. No hay que instalar nada: el certificado de la CA del hospital ya está en todos los puestos corporativos.
 
-- [ ] **Servidor**: Linux x86_64 (Ubuntu 22.04/24.04, Debian 12 o RHEL/Rocky 9). Mínimo recomendado: 2 vCPU, 4 GB de RAM (compilar Angular consume bastante memoria), 30 GB de disco más el espacio para backups.
-- [ ] **Usuario con sudo** y acceso SSH al servidor. Si solo dan acceso como `root`, crea un usuario propio ([sección 3](#usuario-de-trabajo)).
-- [ ] **Docker Engine ≥ 24 con el plugin Compose v2** (`docker compose`, no `docker-compose`). Si solo permiten Podman, avísanos: el stack no está validado con Podman.
-- [ ] **Nombre DNS interno** para la aplicación (p. ej. `techconnect.hospital.local`) apuntando a la IP del servidor.
-- [ ] **Certificado TLS** para ese nombre, emitido por la CA interna del hospital (fichero `.crt` con la cadena intermedia + fichero `.key`). En una red interna **Let's Encrypt/Certbot no funciona**, no uses el ejemplo de Certbot del repo tal cual.
-- [ ] **Acceso a Internet de salida** desde el servidor, o en su defecto el proxy corporativo. Para construir las imágenes hace falta llegar por HTTPS (443) a:
+**Desde fuera del hospital** (por ejemplo, el portátil de in2ai):
 
-  | Dominio | Para qué |
-  | --- | --- |
-  | `registry-1.docker.io` | Docker Hub: índice de imágenes |
-  | `auth.docker.io` | Docker Hub: token de descarga (sin él falla todo `docker pull`) |
-  | `production.cloudflare.docker.com` y `production.cloudfront.docker.com` | Docker Hub: capas de las imágenes |
-  | `registry.npmjs.org` | Dependencias del frontend (`npm ci`) |
-  | `pypi.org` y `files.pythonhosted.org` | `uv` y dependencias de la API |
+1. Conectar la **VPN del hospital**. La VPN de in2ai tiene permitidos los puertos 22, 80 y 443 hacia `10.196.58.23`.
+2. Importar una sola vez el certificado de la CA del hospital (`ca_ryc-public_cert-2.pem`, también en el servidor como `/etc/techconnect/tls/ca-ryc.crt`) como entidad raíz de confianza:
 
-  No hacen falta GitHub, `ghcr.io` ni Google Fonts: `uv` se instala desde PyPI y las fuentes van incluidas en la aplicación. Si no hay salida, usa la [sección 4B](#4b-servidor-sin-acceso-a-internet-construir-fuera-y-trasladar-imágenes).
-- [ ] **Disco para datos**: si el servidor trae un disco aparte para datos, es ahí donde deben ir las imágenes y la base de datos (ver [sección 3](#disco-de-datos-para-docker)).
-- [ ] **Firewall**: abrir 443/TCP (y 80/TCP solo para redirigir a HTTPS) desde la red de usuarios. SSH solo desde la red de administración. **Nunca** exponer 5432 ni 8000.
-- [ ] **Política de backups**: dónde se deben copiar los volcados de base de datos fuera del servidor (NAS, almacenamiento de backup del hospital) y cuánto tiempo se retienen.
-- [ ] **Protección de datos**: confirmar con el DPD/Seguridad de la Información del hospital que el despliegue está autorizado. Son datos de salud (categoría especial, art. 9 RGPD / LOPDGDD).
-- [ ] **Hora del servidor sincronizada (NTP)**: las sesiones de usuario caducan según la hora del sistema.
+   ```powershell
+   Import-Certificate -FilePath "$env:USERPROFILE\Downloads\ca_ryc-public_cert-2.pem" -CertStoreLocation Cert:\CurrentUser\Root
+   ```
+
+   Windows pide confirmación: comprobar que la huella es `51029834CFE205F75CB31806BF9673AB049E855A` y aceptar.
+3. Si el navegador dice que **no encuentra `techconnect.ryc`** (`ERR_NAME_NOT_RESOLVED`), algo está impidiendo usar el DNS de la VPN:
+   - **Tailscale** con su DNS activado: `tailscale set --accept-dns=false` mientras se trabaja con el hospital.
+   - **DNS seguro del navegador**: desactivarlo en Chrome/Edge (*Configuración → Privacidad y seguridad → Seguridad*), o en Firefox añadir `ryc` a `network.trr.excluded-domains`.
+   - Como último recurso, añadir `10.196.58.23 techconnect.ryc` al fichero `hosts` (como administrador).
+
+   Para comprobarlo: `Resolve-DnsName techconnect.ryc` debe devolver `10.196.58.23`.
+
+**Si solo hay acceso SSH** (por ejemplo, una VPN que solo permite el puerto 22), se puede entrar por un túnel:
+
+```powershell
+ssh -N -L 8443:127.0.0.1:443 marcos@10.196.58.23
+```
+
+Con esa ventana abierta, entrar en `https://localhost:8443/` y aceptar el aviso del navegador (el certificado es para `techconnect.ryc`, no para `localhost`).
 
 ---
 
-## 3. Preparar el servidor
+## 3. Conectarse al servidor
 
-### Usuario de trabajo
+1. Conectar la VPN del hospital.
+2. Desde PowerShell:
 
-No despliegues ni operes como `root`. Si Sistemas solo te ha dado acceso como `root`, crea un usuario propio con `sudo` y acceso a Docker (sustituye `marcos` por el tuyo):
+   ```powershell
+   ssh marcos@10.196.58.23
+   ```
+
+3. Ir a la carpeta de la aplicación. **Casi todo se hace desde aquí:**
+
+   ```bash
+   cd /opt/techconnect
+   ```
+
+Ten en cuenta:
+
+- Se entra sin contraseña porque el PC tiene una **clave SSH** autorizada. Para dar acceso a otra persona, añade su clave pública (una línea `ssh-ed25519 …`) al final de `/home/marcos/.ssh/authorized_keys`.
+- Los comandos con `sudo` (cambios del sistema) piden la **contraseña de `marcos`**.
+- Todos los comandos de Docker llevan `--env-file .env.docker`. **Ponlo siempre**: sin él, Compose no ve la configuración (ni el contenedor `tls`).
+- Para salir: `exit`.
+
+---
+
+## 4. Tareas habituales
+
+Todas desde `/opt/techconnect`:
+
+| Quiero… | Comando |
+| --- | --- |
+| Ver si todo funciona | `docker compose --env-file .env.docker ps` (los 4 contenedores `Up`; `db`, `api` y `tls` además `healthy`) |
+| Comprobar que la aplicación responde | `curl -sk https://127.0.0.1/api/health` → `{"status":"healthy"}` |
+| Ver errores de la aplicación | `docker compose --env-file .env.docker logs --tail 100 api` |
+| Ver los mensajes en directo | `docker compose --env-file .env.docker logs -f` (salir con `Ctrl+C`) |
+| Reiniciar la aplicación | `docker compose --env-file .env.docker restart` |
+| Aplicar un cambio en `.env.docker` | `docker compose --env-file .env.docker up -d` (`restart` **no** vuelve a leer el fichero) |
+| Parar todo (sin perder datos) | `docker compose --env-file .env.docker down` |
+| Arrancar todo | `docker compose --env-file .env.docker up -d` |
+| Hacer una copia de seguridad ahora | `/opt/techconnect/backup.sh` |
+| Ver las copias guardadas | `ls -lh /data/backups/techconnect` |
+| Ver si las copias nocturnas fueron bien | `tail /var/log/techconnect-backup.log` (una línea `OK` por noche) |
+| Ver el espacio en disco | `df -h / /data` y `docker system df` |
+
+### Lo que NUNCA hay que hacer
+
+- `docker compose down -v`: la `-v` **borra la base de datos entera**.
+- `seed-db` o `packages/api/create_viewer.py`: cargan datos de prueba y crean usuarios con contraseñas conocidas (`admin@techconnect.local` / `techconnect-dev-password`, `viewer@techconnect.local` / `viewerpassword`). Si alguien los ejecuta por error, desactiva esos usuarios enseguida ([sección 5](#5-usuarios-de-la-aplicación)).
+- Usar el fichero `techconnect.db` del repositorio: es una base de datos de desarrollo.
+- Editar `.env.docker` sin guardar antes una copia (`cp -p .env.docker .env.docker.bak`), o cambiar en él `POSTGRES_PASSWORD` (Postgres solo la lee al crear la base de datos; la API dejaría de conectar).
+
+---
+
+## 5. Usuarios de la aplicación
+
+Hay dos tipos de usuario:
+
+| Tipo | Puede |
+| --- | --- |
+| **Consulta** | Ver todos los datos. No puede cambiar nada |
+| **Administrador** | Además, crear, editar y borrar registros, e importar y exportar Excel/ZIP (*Admin → Transferencia de datos*) |
+
+La aplicación no tiene pantalla para gestionar usuarios ni opción de "he olvidado mi contraseña": todo se hace con los comandos de esta sección, desde `/opt/techconnect`. Cada comando va preguntando los datos uno a uno.
+
+Buenas prácticas:
+
+- Una cuenta por persona; nunca cuentas compartidas.
+- La aplicación no exige contraseñas mínimas: usa contraseñas generadas de **12 caracteres o más**.
+- Envía la contraseña por un canal distinto al del usuario (por ejemplo, el usuario por correo y la contraseña por teléfono).
+- **Desactiva, no borres**: no hay comando para borrar, y una cuenta desactivada se puede recuperar.
+- La aplicación guarda la fecha del **último acceso** de cada usuario, pero no quién creó o modificó cada registro.
+
+**Crear un usuario** (pide email, nombre, si es administrador y la contraseña, que no se ve al escribirla):
 
 ```bash
-# Como root
-useradd -m -G wheel,docker -c "Nombre Apellido" marcos   # en Debian/Ubuntu el grupo de sudo es "sudo", no "wheel"
-passwd marcos                                            # necesaria para usar sudo
+docker compose --env-file .env.docker exec -it api python -c '
+import getpass
+from sqlmodel import Session, select
+from app.core.database import get_engine
+from app.core.security import hash_password, normalize_email
+from models import AuthUser
+email = normalize_email(input("Email: "))
+nombre = input("Nombre completo: ")
+admin = input("¿Administrador? (s/N): ").strip().lower() == "s"
+pwd = getpass.getpass("Contraseña: ")
+with Session(get_engine()) as s:
+    if s.exec(select(AuthUser).where(AuthUser.email == email)).first():
+        raise SystemExit(f"Ya existe un usuario con email {email}")
+    s.add(AuthUser(email=email, password_hash=hash_password(pwd), full_name=nombre, is_active=True, is_admin=admin))
+    s.commit()
+print("Usuario creado:", email)
+'
+```
 
-# Mismo acceso SSH por clave que root (si entras a root con tu clave)
+**Cambiar la contraseña de un usuario** (por ejemplo, si la ha olvidado):
+
+```bash
+docker compose --env-file .env.docker exec -it api python -c '
+import getpass
+from sqlmodel import Session, select
+from app.core.database import get_engine
+from app.core.security import hash_password, normalize_email
+from models import AuthUser
+email = normalize_email(input("Email: "))
+with Session(get_engine()) as s:
+    user = s.exec(select(AuthUser).where(AuthUser.email == email)).first()
+    if user is None:
+        raise SystemExit(f"No existe {email}")
+    user.password_hash = hash_password(getpass.getpass("Nueva contraseña: "))
+    s.add(user)
+    s.commit()
+print("Contraseña actualizada:", email)
+'
+```
+
+**Ver todos los usuarios** (tipo, si está activo y último acceso; no cambia nada):
+
+```bash
+docker compose --env-file .env.docker exec -T api python -c '
+from sqlmodel import Session, select
+from app.core.database import get_engine
+from models import AuthUser
+with Session(get_engine()) as s:
+    users = s.exec(select(AuthUser).order_by(AuthUser.email)).all()
+    print("%-35s %-28s %-14s %-9s %s" % ("EMAIL", "NOMBRE", "TIPO", "ESTADO", "ULTIMO ACCESO (UTC)"))
+    for u in users:
+        print("%-35s %-28s %-14s %-9s %s" % (
+            u.email, (u.full_name or "")[:28],
+            "administrador" if u.is_admin else "consulta",
+            "activo" if u.is_active else "INACTIVO",
+            u.last_login_at.strftime("%Y-%m-%d %H:%M") if u.last_login_at else "nunca"))
+    print("Total:", len(users))
+'
+```
+
+**Dar de baja, reactivar o cambiar el tipo de un usuario** (pide el email y luego, para cada dato, `s`, `n` o Enter para dejarlo como está):
+
+```bash
+docker compose --env-file .env.docker exec -it api python -c '
+from sqlmodel import Session, delete, select
+from app.core.database import get_engine
+from app.core.security import normalize_email
+from models import AuthSession, AuthUser
+email = normalize_email(input("Email: "))
+with Session(get_engine()) as s:
+    user = s.exec(select(AuthUser).where(AuthUser.email == email)).first()
+    if user is None:
+        raise SystemExit(f"No existe {email}")
+    print("Ahora:", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
+    activo = input("¿Activo? (s/n, Enter = no cambiar): ").strip().lower()
+    admin = input("¿Administrador? (s/n, Enter = no cambiar): ").strip().lower()
+    if activo in ("s", "n"):
+        user.is_active = activo == "s"
+    if admin in ("s", "n"):
+        user.is_admin = admin == "s"
+    if not user.is_active:
+        s.exec(delete(AuthSession).where(AuthSession.user_id == user.id))
+    s.add(user)
+    s.commit()
+    print("Guardado:", email, "->", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
+'
+```
+
+- Al desactivar a alguien **se cierran también sus sesiones abiertas**: deja de poder usar la aplicación en ese momento.
+- El cambio de tipo se aplica en la siguiente acción del usuario, sin que tenga que volver a entrar.
+
+### La cuenta de administrador inicial
+
+`admin@techconnect.local` se creó en la instalación a partir de `AUTH_BOOTSTRAP_EMAIL` y `AUTH_BOOTSTRAP_PASSWORD` de `.env.docker`. Mientras esas dos variables sigan en el fichero, en cada arranque de la API esa cuenta se vuelve a activar y a hacer administradora (la contraseña no se toca).
+
+Cuando haya cuentas individuales de administrador:
+
+1. Guarda la contraseña de `admin@techconnect.local` en el gestor de contraseñas.
+2. Borra la línea `AUTH_BOOTSTRAP_PASSWORD=…` de `.env.docker`.
+3. Aplica el cambio: `docker compose --env-file .env.docker up -d api`.
+
+A partir de ahí la cuenta se gestiona como cualquier otra (se puede desactivar).
+
+---
+
+## 6. Copias de seguridad
+
+Cada noche a las **02:30** el script `/opt/techconnect/backup.sh` (programado en el `crontab` de `marcos`) guarda una copia completa de la base de datos en `/data/backups/techconnect`, con el nombre `techconnect_AAAA-MM-DD_HHMM.dump`. Se conservan **30 días** y cada copia deja una línea `OK` en `/var/log/techconnect-backup.log`. Las copias contienen datos de pacientes: solo `marcos` puede leerlas.
+
+Ahora mismo las copias solo están en el propio servidor (en el disco de datos). La copia fuera del servidor está [pendiente](#11-pendiente).
+
+**Comprobar que se están haciendo:**
+
+```bash
+tail -5 /var/log/techconnect-backup.log
+ls -lh /data/backups/techconnect | tail -5
+```
+
+**Probar que una copia se puede recuperar**, sin tocar producción: se restaura en una base temporal, se compara con la real y se borra. Conviene hacerlo de vez en cuando (la última prueba fue el 2026-11-19).
+
+```bash
+cd /opt/techconnect
+LAST=$(ls -t /data/backups/techconnect/techconnect_*.dump | head -1)
+DB="docker compose --env-file .env.docker exec -T db"
+
+$DB sh -c 'createdb -U "$POSTGRES_USER" restore_test' </dev/null
+$DB sh -c 'pg_restore -U "$POSTGRES_USER" -d restore_test --no-owner' < "$LAST"
+
+# Cada par de líneas debe coincidir (temporal / producción)
+for d in restore_test techconnect; do
+  $DB sh -c "psql -U \"\$POSTGRES_USER\" -d $d -tAc \"select count(*) from information_schema.tables where table_schema = 'public'\"" </dev/null
+done
+for d in restore_test techconnect; do
+  $DB sh -c "psql -U \"\$POSTGRES_USER\" -d $d -tAc 'select count(*) from patient'" </dev/null
+done
+
+$DB sh -c 'dropdb -U "$POSTGRES_USER" restore_test' </dev/null
+```
+
+**Recuperar una copia sobre producción.** Solo si se han perdido o estropeado datos: **sustituye todo** lo que hay en la base de datos por el contenido de la copia, así que se pierde lo hecho después de esa copia. Haz antes una copia del estado actual (`/opt/techconnect/backup.sh`).
+
+```bash
+cd /opt/techconnect
+docker compose --env-file .env.docker stop web api
+docker compose --env-file .env.docker exec -T db \
+  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner' \
+  < /data/backups/techconnect/techconnect_AAAA-MM-DD_HHMM.dump
+docker compose --env-file .env.docker start api web
+```
+
+Como complemento, un administrador puede descargar todos los datos en Excel o CSV desde *Admin → Transferencia de datos*.
+
+> `docker compose exec -T` lee la entrada del teclado. Dentro de scripts, añade `</dev/null` a cada `exec` que no reciba un fichero; si no, se come el resto del script.
+
+---
+
+## 7. Actualizar a una versión nueva
+
+En el servidor no hay `git` ni acceso a GitHub: el código se empaqueta en el PC y se copia por SSH. Cada versión es un **tag de git** (`v1.1.0`, `v1.2.0`…).
+
+**Antes de empezar:**
+
+- Avisa a los usuarios: habrá unos minutos sin servicio. Mejor fuera del horario de trabajo.
+- Mira si la versión nueva cambia la base de datos ([abajo](#cambios-en-la-base-de-datos)).
+
+**1. En el PC**, desde el repositorio (cambia `v1.2.0` por la versión nueva):
+
+```powershell
+git -c core.autocrlf=false archive --format=tar.gz --prefix=techconnect/ -o techconnect-v1.2.0.tar.gz v1.2.0
+scp techconnect-v1.2.0.tar.gz marcos@10.196.58.23:/tmp/
+```
+
+`core.autocrlf=false` es necesario en Windows: sin él, los ficheros llegan con finales de línea de Windows y fallan en el servidor.
+
+**2. En el servidor** (cambia `v1.1.0` por la versión que hay ahora, `cat /opt/techconnect/VERSION`):
+
+```bash
+/opt/techconnect/backup.sh                              # copia de seguridad justo antes
+
+cd /opt
+sudo mv techconnect techconnect-v1.1.0                  # se guarda la versión actual para poder volver
+sudo tar xzf /tmp/techconnect-v1.2.0.tar.gz -C /opt
+sudo cp -p techconnect-v1.1.0/.env.docker techconnect/  # configuración y contraseñas
+sudo cp -p techconnect-v1.1.0/backup.sh techconnect/    # script de copias
+echo v1.2.0 | sudo tee techconnect/VERSION
+sudo chown -R marcos:marcos /opt/techconnect
+
+cd /opt/techconnect
+docker compose --env-file .env.docker up -d --build --force-recreate
+docker compose --env-file .env.docker ps
+```
+
+- La carpeta nueva se tiene que llamar `techconnect`: así Docker usa la misma base de datos.
+- `--force-recreate` es necesario para que todos los contenedores (también `tls`) usen la carpeta nueva.
+- La construcción tarda varios minutos (sobre todo la parte web).
+
+**3. Comprobar**, desde un ordenador del hospital: la web carga, se puede entrar, se ven los datos y funciona *Admin → Transferencia de datos*.
+
+**4. Limpiar** cuando todo lleve unos días bien: `sudo rm -rf /opt/techconnect-v1.1.0` y `docker image prune`.
+
+Anota la actualización en el [historial](#12-historial).
+
+### Cambios en la base de datos
+
+La aplicación crea las tablas nuevas al arrancar, pero **no modifica las que ya existen**. Si una versión cambia columnas de una tabla existente, hay que aplicar el cambio a mano o la aplicación dará errores. Para saberlo, en el PC:
+
+```powershell
+git diff v1.1.0 v1.2.0 -- packages/schemas/models/
+```
+
+Si hay cambios, se prepara un fichero SQL y se aplica después de la copia de seguridad y antes del `up -d`:
+
+```bash
+docker compose --env-file .env.docker exec -T db \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < cambios.sql
+```
+
+### Volver a la versión anterior
+
+```bash
+cd /opt
+sudo mv techconnect techconnect-v1.2.0-fallida
+sudo mv techconnect-v1.1.0 techconnect
+cd /opt/techconnect
+docker compose --env-file .env.docker up -d --build --force-recreate
+```
+
+Si la versión nueva había cambiado la base de datos, recupera además la copia hecha justo antes de actualizar ([sección 6](#6-copias-de-seguridad)).
+
+---
+
+## 8. Certificado HTTPS
+
+| Dato | Valor |
+| --- | --- |
+| Ficheros en uso | `/etc/techconnect/tls/techconnect.crt` y `techconnect.key` (solo `root`) |
+| Emitido por | CA-RYC (`HRyC Servicio de Informatica CA`), la CA interna de Sistemas del hospital |
+| Para | `techconnect.ryc` y la IP `10.196.58.23` |
+| Caduca | 2036-11-22, pero **la CA caduca el 2032-06-26**: hay que renovarlo antes de esa fecha |
+| Otros ficheros en la carpeta | `techconnect-ryc.{crt,key,csr}` (originales de la petición), `ca-ryc.crt` (certificado de la CA) y `techconnect.{crt,key}.autofirmado` (el certificado provisional anterior) |
+
+**Renovarlo** (o sustituirlo):
+
+1. Generar en el servidor una clave y una petición nuevas (la clave no sale del servidor). Sistemas pide exactamente este *Subject* y clave de 2048 bits o más:
+
+   ```bash
+   cd /etc/techconnect/tls
+   sudo openssl req -new -newkey rsa:2048 -nodes -sha256 \
+     -keyout techconnect-nuevo.key -out techconnect-nuevo.csr \
+     -subj "/C=ES/ST=Madrid/L=Madrid/O=IN2AI/OU=ryc/CN=techconnect.ryc" \
+     -addext "subjectAltName=DNS:techconnect.ryc"
+   sudo chmod 600 techconnect-nuevo.key
+   sudo cat techconnect-nuevo.csr
+   ```
+
+2. Enviar el `.csr` a Sistemas. Devuelven el certificado firmado.
+3. Copiarlo al servidor como `/etc/techconnect/tls/techconnect-nuevo.crt` y comprobar que lo firma la CA y que corresponde a la clave:
+
+   ```bash
+   cd /etc/techconnect/tls
+   sudo openssl verify -CAfile ca-ryc.crt techconnect-nuevo.crt
+   [ "$(sudo openssl x509 -in techconnect-nuevo.crt -noout -pubkey)" = "$(sudo openssl pkey -in techconnect-nuevo.key -pubout)" ] && echo COINCIDEN
+   ```
+
+4. Guardar el actual e instalar el nuevo:
+
+   ```bash
+   sudo cp -p techconnect.crt techconnect.crt.anterior && sudo cp -p techconnect.key techconnect.key.anterior
+   sudo install -m 644 techconnect-nuevo.crt techconnect.crt
+   sudo install -m 600 techconnect-nuevo.key techconnect.key
+   cd /opt/techconnect && docker compose --env-file .env.docker restart tls
+   ```
+
+5. Comprobar la fecha de caducidad nueva y entrar desde un ordenador del hospital:
+
+   ```bash
+   openssl s_client -connect 127.0.0.1:443 -servername techconnect.ryc </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -enddate
+   ```
+
+Si algo falla, volver a poner los ficheros `.anterior` y repetir el `restart tls`.
+
+`curl` en Windows da el error `CERT_TRUST_REVOCATION_STATUS_UNKNOWN` con este certificado porque no publica lista de revocación: usa `curl --ssl-no-revoke`. A los navegadores no les afecta.
+
+---
+
+## 9. Problemas comunes
+
+| Qué pasa | Causa probable | Qué hacer |
+| --- | --- | --- |
+| La web no carga desde el PC, pero en el servidor `curl -sk https://127.0.0.1/api/health` responde | VPN, DNS o firewall de red | Ver la [sección 2](#2-entrar-en-la-aplicación) (Tailscale, DNS seguro); si es desde un PC del hospital, avisar a Sistemas |
+| `502 Bad Gateway` | `api` o `web` no están en marcha | `docker compose --env-file .env.docker ps` y `logs --tail 100 api` |
+| Se entra, pero vuelve a pedir el login | Se está entrando por `http://` en lugar de `https://` | Entrar siempre por `https://techconnect.ryc/` |
+| `api` se reinicia una y otra vez con `password authentication failed` | Se cambió `POSTGRES_PASSWORD` en `.env.docker` | Volver a la contraseña original (hay copia en la carpeta de la versión anterior) |
+| `tls` no arranca o se reinicia | Falta el certificado o tiene otro nombre | `docker compose --env-file .env.docker logs tls`; deben existir `techconnect.crt` y `techconnect.key` en `/etc/techconnect/tls` |
+| Parece que "han desaparecido" los datos tras actualizar | La carpeta nueva no se llama `techconnect` o se ejecutó `down -v` | `docker volume ls` debe mostrar `techconnect_postgres-data`; si no, recuperar la última copia |
+| Falla la construcción con `403` y `X-Squid-Error: ERR_ACCESS_DENIED` | El proxy del hospital no permite ese dominio | Pedir a Sistemas que lo autorice ([anexo B](#anexo-b-montar-el-servidor-desde-cero)) |
+| Falla la construcción con `failed to fetch anonymous token … auth.docker.io` | La sesión no tiene el proxy configurado | Cerrar la sesión SSH y volver a entrar (`/etc/profile.d/docker-proxy.sh` solo se carga al iniciar sesión) |
+| La construcción de `web` se corta sin un error claro | Falta de memoria | Volver a intentarlo con el resto de contenedores parados, o pedir más RAM |
+| Una importación de Excel/ZIP da error `413` | El fichero pasa de 50 MB | Dividir el fichero |
+
+---
+
+## 10. Seguridad
+
+- Solo están abiertos los puertos 22 (SSH), 80 (redirige a HTTPS) y 443 (la web). La base de datos y la API no son accesibles desde la red.
+- HTTPS con el certificado del hospital; las cookies de sesión solo viajan cifradas (`AUTH_COOKIE_SECURE=true`). La sesión caduca a las 8 horas.
+- `.env.docker` solo lo puede leer `marcos` (permisos `600`) y nunca se sube a git.
+- Las copias de seguridad solo las puede leer `marcos`.
+- Nada de datos de prueba ni usuarios de prueba en producción.
+- Cada versión instalada corresponde a un tag de git, con copia de seguridad antes de actualizar.
+
+---
+
+## 11. Pendiente
+
+Depende de Sistemas:
+
+- [ ] **Servidor de hora (NTP)** para `chronyd`, que está parado. Cuando lo den: en `/etc/chrony.conf` sustituir la línea `pool 2.rhel.pool.ntp.org iburst` por `server <ip-ntp> iburst`, y `sudo systemctl enable --now chronyd`; comprobar con `chronyc sources`.
+- [ ] **Destino para una copia de seguridad fuera del servidor** (servidor SSH, NAS…). Cuando lo den, añadir al final de `backup.sh` la copia hacia ese destino.
+- [ ] **Arreglar `dnf`** para que el servidor reciba parches de seguridad: usa un proxy (`172.22.201.205:8080`) que no responde y no llega a Red Hat (`subscription.rhsm.redhat.com` bloqueado). No afecta a la aplicación.
+
+Seguridad (hacer cuanto antes):
+
+- [ ] Cambiar la contraseña de `root`, que se compartió por correo.
+- [ ] Crear cuentas individuales y retirar `AUTH_BOOTSTRAP_PASSWORD` de `.env.docker` ([sección 5](#la-cuenta-de-administrador-inicial)).
+- [ ] Confirmar con el Delegado de Protección de Datos del hospital que el despliegue está autorizado (datos de salud).
+
+Limpieza (cuando todo lleve unos días funcionando bien):
+
+- [ ] Borrar la versión anterior: `sudo rm -rf /opt/techconnect-v1.0.0`.
+- [ ] Borrar el certificado provisional: `sudo rm /etc/techconnect/tls/techconnect.{crt,key}.autofirmado`.
+
+Recordatorios:
+
+- [ ] Renovar el certificado HTTPS antes del **2032-06-26** ([sección 8](#8-certificado-https)).
+
+---
+
+## 12. Historial
+
+| Fecha | Versión | Qué se hizo |
+| --- | --- | --- |
+| 2026-11-19 | `v1.0.0` | Preparación del servidor (usuario, disco de datos, proxy, logs, firewall), primera instalación, copias de seguridad programadas y recuperación probada |
+| 2026-11-19 | `v1.0.0` | HTTPS con el contenedor `tls` y un certificado provisional autofirmado |
+| 2026-11-19 | `v1.1.0` | Actualización con el procedimiento de la [sección 7](#7-actualizar-a-una-versión-nueva). Comprobado: HTTPS, login, datos intactos, copia de seguridad |
+| 2026-11-20 | `v1.1.0` | Sistemas crea `techconnect.ryc` y confirma el acceso desde las redes del hospital. Petición de certificado (CSR) enviada |
+| 2026-11-25 | `v1.1.0` | Instalado el certificado de CA-RYC |
+| 2026-12-01 | `v1.1.0` | Sistemas abre los puertos 80 y 443 por la VPN de in2ai |
+| 2026-12-18 | `v1.1.0` | Comandos para ver, desactivar y cambiar el tipo de usuarios, probados en el servidor |
+
+Añade una fila en cada actualización, cambio de configuración o recuperación de una copia.
+
+---
+
+## Anexo A. Cómo está montado el servidor
+
+Copias de los ficheros originales antes de tocarlos: `/root/pre-techconnect-backup/`.
+
+| Qué | Dónde | Detalle |
+| --- | --- | --- |
+| Usuario de trabajo | `marcos` | Grupos `wheel` (sudo) y `docker`; entra con clave SSH |
+| Disco de datos | `/dev/sdb` (100 GB, XFS, etiqueta `techdata`) montado en `/data` | Línea en `/etc/fstab`: `UUID=a6f767b8-6363-4267-bd63-fec176bed549 /data xfs defaults 0 0` |
+| Datos de Docker en el disco de datos | `/etc/fstab` | `/data/docker` montado en `/var/lib/docker` (volúmenes, base de datos) y `/data/containerd` en `/var/lib/containerd` (imágenes) |
+| Arranque ordenado | `/etc/systemd/system/{docker,containerd}.service.d/data-mounts.conf` | Docker no arranca hasta que el disco de datos está montado |
+| Proxy de Docker | `/etc/systemd/system/{docker,containerd}.service.d/http-proxy.conf` | `HTTP_PROXY`/`HTTPS_PROXY=http://172.22.201.195:80`, `NO_PROXY=localhost,127.0.0.1,::1,10.196.58.0/25` |
+| Proxy del comando `docker` | `/etc/profile.d/docker-proxy.sh` | Las mismas variables, para las sesiones de usuario |
+| Proxy dentro de los contenedores al construir | `~/.docker/config.json` de `root` y de `marcos` | Mismo proxy, con `noProxy: localhost,127.0.0.1,db,api,web` (obligatorio, para que los contenedores se hablen entre sí sin proxy) |
+| Logs de Docker limitados | `/etc/docker/daemon.json` | `json-file`, 20 MB × 5 ficheros por contenedor |
+| Firewall | firewalld, zona `public` | Añadidos `http` y `https` |
+| Certificado | `/etc/techconnect/tls/` | [Sección 8](#8-certificado-https) |
+| Aplicación | `/opt/techconnect` | Código del tag instalado, `.env.docker`, `backup.sh`, `VERSION` |
+| Copias de seguridad | `/data/backups/techconnect`, `crontab` de `marcos` (`30 2 * * *`), log en `/var/log/techconnect-backup.log` | [Sección 6](#6-copias-de-seguridad) |
+
+Sin cambiar desde la entrega del servidor: SELinux desactivado, `dnf` sin funcionar y `chronyd` parado ([pendientes](#11-pendiente)). No se ha instalado ningún paquete del sistema.
+
+Red: el servidor solo sale a Internet por el proxy de servicios `proxyserviciosjc.madrid.org` (`172.22.201.195`, puerto 80, sin usuario) y solo a estos dominios, autorizados por Sistemas: `registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`, `production.cloudfront.docker.com` (imágenes de Docker), `registry.npmjs.org` (parte web) y `pypi.org`, `files.pythonhosted.org` (API). GitHub y Google Fonts están bloqueados y no hacen falta. DNS: `techconnect.ryc` (alias de la aplicación), `hrcbiomodelos.ryc` e `in2aihrc01.ryc`, todos a `10.196.58.23`.
+
+### Configuración (`/opt/techconnect/.env.docker`)
+
+| Variable | Para qué |
+| --- | --- |
+| `COMPOSE_FILE=compose.yaml:compose.tls.yaml` | Activa el contenedor `tls` |
+| `TECHCONNECT_TLS_DIR=/etc/techconnect/tls` | Carpeta del certificado |
+| `TECHCONNECT_HTTP_PORT=8080` | Puerto interno del contenedor `web`, solo accesible desde el propio servidor |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Base de datos. La contraseña solo se aplica al crearla: **no cambiarla** |
+| `DATABASE_URL` | Conexión de la API a la base de datos, con la misma contraseña. Si faltara, la API usaría una base de datos temporal y **se perderían los datos** |
+| `AUTH_BOOTSTRAP_EMAIL`, `AUTH_BOOTSTRAP_PASSWORD`, `AUTH_BOOTSTRAP_FULL_NAME` | Administrador inicial ([sección 5](#la-cuenta-de-administrador-inicial)) |
+| `AUTH_COOKIE_SECURE=true` | La sesión solo funciona por HTTPS |
+| `AUTH_SESSION_TTL_MINUTES=480` | La sesión caduca a las 8 horas |
+
+---
+
+## Anexo B. Montar el servidor desde cero
+
+Solo hace falta si se pierde el servidor o se monta otro igual. Son los pasos que se siguieron en noviembre de 2026; los detalles de cada pieza están en el [anexo A](#anexo-a-cómo-está-montado-el-servidor). Requisitos: Linux x86_64 con Docker 24 o posterior y Docker Compose v2, al menos 2 vCPU y 4 GB de RAM, disco de datos aparte y los dominios del proxy autorizados.
+
+**1. Usuario de trabajo** (como `root`):
+
+```bash
+useradd -m -G wheel,docker -c "Nombre Apellido" marcos
+passwd marcos
 install -d -m 700 -o marcos -g marcos /home/marcos/.ssh
 install -m 600 -o marcos -g marcos /root/.ssh/authorized_keys /home/marcos/.ssh/authorized_keys
 ```
 
-Si Docker aún no está instalado, el grupo `docker` no existe todavía: crea el usuario sin él y añádelo después con `sudo usermod -aG docker marcos` (y vuelve a iniciar sesión).
+El resto se hace como `marcos`.
 
-Comprueba desde tu PC que entras con `ssh marcos@<servidor>` y que `sudo -v` y `docker ps` funcionan. A partir de aquí, todos los pasos se hacen con este usuario. Cambia también la contraseña de `root` si se ha compartido por correo o documentos.
-
-### Docker
-
-Instala Docker siguiendo la guía oficial para la distribución (<https://docs.docker.com/engine/install/>) y comprueba:
+**2. Disco de datos.** Comprueba antes con `lsblk -f` que `/dev/sdb` está vacío: `mkfs` borra su contenido.
 
 ```bash
-docker --version          # >= 24
-docker compose version    # v2 o superior (plugin "docker compose", no "docker-compose")
-sudo systemctl enable --now docker
-```
-
-### Disco de datos para Docker
-
-Docker guarda los datos en dos sitios:
-
-- `/var/lib/docker`: volúmenes, entre ellos la base de datos (`postgres-data`).
-- `/var/lib/containerd`: imágenes y caché de build. Docker 29 y posteriores usan por defecto el almacén de imágenes de containerd.
-
-Si el servidor tiene un disco de datos separado (por ejemplo `/dev/sdb` sin particionar), móntalo en `/data` y lleva **los dos** directorios ahí, **antes** de construir o arrancar nada. Comprueba primero el nombre del disco con `lsblk` y que está vacío: `mkfs` borra su contenido.
-
-```bash
-lsblk -f                                   # el disco de datos no debe tener FSTYPE ni MOUNTPOINT
 sudo systemctl stop docker docker.socket containerd
-
-sudo mkfs.xfs /dev/sdb
+sudo mkfs.xfs -L techdata /dev/sdb
 sudo mkdir -p /data
 echo "UUID=$(sudo blkid -s UUID -o value /dev/sdb) /data xfs defaults 0 0" | sudo tee -a /etc/fstab
 sudo systemctl daemon-reload && sudo mount /data
 
-# Mover el contenido actual y montarlo en su ruta original
 sudo mkdir -p /data/docker /data/containerd
 sudo cp -a /var/lib/docker/. /data/docker/
 sudo cp -a /var/lib/containerd/. /data/containerd/
@@ -131,582 +569,84 @@ sudo rm -rf /var/lib/docker/* /var/lib/containerd/*
 echo "/data/docker     /var/lib/docker     none bind 0 0" | sudo tee -a /etc/fstab
 echo "/data/containerd /var/lib/containerd none bind 0 0" | sudo tee -a /etc/fstab
 sudo systemctl daemon-reload && sudo mount -a
+sudo findmnt --verify
 
-df -h /var/lib/docker /var/lib/containerd  # ambos deben mostrar el disco de datos
-sudo findmnt --verify                      # "Success, no errors or warnings detected"
-
-# Que Docker y containerd no arranquen antes de que estén montados
 for s in docker containerd; do
   sudo mkdir -p /etc/systemd/system/$s.service.d
   printf '[Unit]\nRequiresMountsFor=/var/lib/docker /var/lib/containerd\n' \
     | sudo tee /etc/systemd/system/$s.service.d/data-mounts.conf >/dev/null
 done
-sudo systemctl daemon-reload
-
-sudo systemctl start containerd docker
-docker images                              # las imágenes que hubiera siguen ahí
+sudo systemctl daemon-reload && sudo systemctl start containerd docker
 ```
 
-### Rotación de logs de Docker (importante)
+**3. Logs de Docker limitados.** Añade a `/etc/docker/daemon.json` (sin borrar lo que ya tenga) `"log-driver": "json-file", "log-opts": { "max-size": "20m", "max-file": "5" }`, comprueba que sigue siendo válido con `python3 -m json.tool /etc/docker/daemon.json` y reinicia con `sudo systemctl restart docker`.
 
-Por defecto Docker guarda los logs de los contenedores sin límite y acaban llenando el disco. Crea o edita `/etc/docker/daemon.json`:
-
-```json
-{
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "20m", "max-file": "5" }
-}
-```
-
-Si `/etc/docker/daemon.json` ya existe (`cat /etc/docker/daemon.json`), **añade** estas claves a las que ya tenga en lugar de sobrescribir el fichero, y comprueba que sigue siendo JSON válido (`python3 -m json.tool /etc/docker/daemon.json`). Un JSON roto impide que Docker arranque.
+**4. Proxy.** Hacen falta las tres piezas: si falta una, la construcción falla.
 
 ```bash
-sudo systemctl restart docker
+P=http://172.22.201.195:80
+N=localhost,127.0.0.1,::1,10.196.58.0/25
+for s in docker containerd; do
+  sudo mkdir -p /etc/systemd/system/$s.service.d
+  printf '[Service]\nEnvironment="HTTP_PROXY=%s"\nEnvironment="HTTPS_PROXY=%s"\nEnvironment="NO_PROXY=%s"\n' $P $P $N \
+    | sudo tee /etc/systemd/system/$s.service.d/http-proxy.conf >/dev/null
+done
+sudo systemctl daemon-reload && sudo systemctl restart containerd docker
+
+printf 'export HTTP_PROXY=%s\nexport HTTPS_PROXY=%s\nexport NO_PROXY=%s\n' $P $P $N \
+  | sudo tee /etc/profile.d/docker-proxy.sh >/dev/null
+
+mkdir -p ~/.docker
+cat > ~/.docker/config.json <<EOF
+{ "proxies": { "default": { "httpProxy": "$P", "httpsProxy": "$P", "noProxy": "localhost,127.0.0.1,db,api,web" } } }
+EOF
 ```
 
-### Si el hospital usa proxy de salida
+Cierra la sesión SSH y vuelve a entrar.
 
-Con proxy, cada pieza que sale a Internet necesita su propia configuración. Hacen falta **las tres** siguientes; si falta una, `docker pull` puede funcionar y el build fallar igualmente.
-
-1. **Demonios `docker` y `containerd`** (descarga de imágenes). Desde Docker 29 las imágenes las gestiona containerd, así que el proxy va en los dos servicios:
-
-   ```bash
-   for s in docker containerd; do
-     sudo mkdir -p /etc/systemd/system/$s.service.d
-     sudo tee /etc/systemd/system/$s.service.d/http-proxy.conf >/dev/null <<'EOF'
-   [Service]
-   Environment="HTTP_PROXY=http://proxy.hospital.local:8080"
-   Environment="HTTPS_PROXY=http://proxy.hospital.local:8080"
-   Environment="NO_PROXY=localhost,127.0.0.1,::1"
-   EOF
-   done
-   sudo systemctl daemon-reload && sudo systemctl restart containerd docker
-   docker info | grep -i proxy   # debe mostrar el proxy
-   ```
-
-   Usa estos ficheros de systemd aunque `/etc/docker/daemon.json` ya tenga una sección `"proxies"`.
-
-2. **Cliente `docker` / `docker compose`** (tokens del registro). Con BuildKit, el token de Docker Hub para las imágenes base (`FROM …`) lo pide el propio comando `docker compose build`, no el demonio. Si la shell que lo lanza no tiene proxy, el build falla con `failed to fetch anonymous token … lookup auth.docker.io … server misbehaving` aunque `docker pull` funcione. Déjalo fijo para todos los usuarios:
-
-   ```bash
-   sudo tee /etc/profile.d/docker-proxy.sh >/dev/null <<'EOF'
-   export HTTP_PROXY=http://proxy.hospital.local:8080
-   export HTTPS_PROXY=http://proxy.hospital.local:8080
-   export NO_PROXY=localhost,127.0.0.1,::1
-   EOF
-   ```
-
-   Cierra sesión y vuelve a entrar, y comprueba con `env | grep _PROXY`. Este fichero solo se carga en sesiones interactivas: si el build se lanza desde un script o `cron`, exporta esas variables en el propio script.
-
-3. **Dentro de los contenedores** (`npm ci` y `uv sync` durante el build), crea `~/.docker/config.json` en el usuario que vaya a lanzar el build:
-
-   ```json
-   {
-     "proxies": {
-       "default": {
-         "httpProxy": "http://proxy.hospital.local:8080",
-         "httpsProxy": "http://proxy.hospital.local:8080",
-         "noProxy": "localhost,127.0.0.1,db,api,web"
-       }
-     }
-   }
-   ```
-
-   `db,api,web` en `noProxy` es **obligatorio**: esta configuración también se inyecta en los contenedores y, sin ella, la API intentaría llegar a la base de datos a través del proxy.
-
-4. Si el proxy hace **inspección TLS** (sustituye certificados), `npm ci` y `uv sync` fallarán con errores tipo `SELF_SIGNED_CERT_IN_CHAIN` o `certificate verify failed`. En ese caso lo más sencillo es construir las imágenes fuera ([sección 4B](#4b-servidor-sin-acceso-a-internet-construir-fuera-y-trasladar-imágenes)) o pedir a Sistemas una excepción del proxy para esos dominios.
-
----
-
-## 4. Configurar y construir
-
-### 4.0 Copiar el código al servidor
-
-Cada despliegue corresponde a un **tag de git** (`v1.0.0`, `v1.1.0`…), así siempre se sabe qué versión hay en producción y a cuál volver. Si todavía no existe, créalo en el equipo de desarrollo antes del primer despliegue:
+**5. Código** (en el PC y después en el servidor, como en la [sección 7](#7-actualizar-a-una-versión-nueva), pero sin versión anterior):
 
 ```bash
-git tag -a v1.0.0 -m "Primer despliegue en el hospital"
-git push origin v1.0.0
+sudo tar xzf /tmp/techconnect-v1.1.0.tar.gz -C /opt
+echo v1.1.0 | sudo tee /opt/techconnect/VERSION
+sudo chown -R marcos:marcos /opt/techconnect
 ```
 
-**Opción A: el servidor tiene `git` y llega a GitHub**
-
-```bash
-sudo git clone --branch v1.0.0 <url-del-repositorio> /opt/techconnect
-```
-
-**Opción B: sin `git` en el servidor o con GitHub bloqueado por el proxy** (lo habitual en la red del hospital). Empaqueta el tag en tu equipo y cópialo por SSH:
-
-```bash
-# En tu equipo, desde el repositorio
-# core.autocrlf=false: en Windows, sin esto los ficheros salen con finales de línea CRLF
-git -c core.autocrlf=false archive --format=tar.gz --prefix=techconnect/ -o techconnect-v1.0.0.tar.gz v1.0.0
-scp techconnect-v1.0.0.tar.gz <usuario>@<servidor>:/tmp/
-```
-
-```bash
-# En el servidor
-sudo tar xzf /tmp/techconnect-v1.0.0.tar.gz -C /opt
-echo v1.0.0 | sudo tee /opt/techconnect/VERSION   # sin git no hay "git describe"
-sudo chown -R $USER:$USER /opt/techconnect
-```
-
-El directorio debe llamarse `techconnect`: Compose usa ese nombre para el proyecto, las imágenes (`techconnect-api`, `techconnect-web`) y el volumen de datos (`techconnect_postgres-data`).
-
-### 4.1 Fichero de entorno `.env.docker`
+**6. Configuración.** Crea `.env.docker` a partir de la plantilla y rellénalo con las variables del [anexo A](#configuración-opttechconnectenvdocker):
 
 ```bash
 cd /opt/techconnect
-cp .env.docker.example .env.docker
-chmod 600 .env.docker
+cp .env.docker.example .env.docker && chmod 600 .env.docker
+openssl rand -hex 24      # contraseña de PostgreSQL (en hexadecimal: va dentro de DATABASE_URL)
+openssl rand -base64 18   # contraseña inicial del administrador
 ```
 
-Genera contraseñas fuertes. Usa formato hexadecimal para la de PostgreSQL: va dentro de una URL y los caracteres especiales (`@`, `:`, `/`, `#`…) la romperían.
+**7. Certificado.** Coloca `techconnect.crt` (644) y `techconnect.key` (600) en `/etc/techconnect/tls/` ([sección 8](#8-certificado-https)). Mientras llega el del hospital, sirve uno provisional:
 
 ```bash
-openssl rand -hex 24     # contraseña de PostgreSQL
-openssl rand -base64 18  # contraseña inicial del administrador
-```
-
-Edita `.env.docker`:
-
-```bash
-TECHCONNECT_HTTP_PORT=8080
-
-POSTGRES_DB=techconnect
-POSTGRES_USER=techconnect
-POSTGRES_PASSWORD=<contraseña-hex-generada>
-
-# Debe usar LA MISMA contraseña que POSTGRES_PASSWORD. El host es "db" (nombre del servicio).
-DATABASE_URL=postgresql://techconnect:<contraseña-hex-generada>@db:5432/techconnect
-
-# Administrador inicial (se crea en el primer arranque)
-AUTH_BOOTSTRAP_EMAIL=<email-del-responsable>@hospital.es
-AUTH_BOOTSTRAP_PASSWORD=<contraseña-admin-generada>
-AUTH_BOOTSTRAP_FULL_NAME="Administrador TechConnect"
-
-# Producción: cookies de sesión solo por HTTPS
-AUTH_COOKIE_SECURE=true
-# Duración de la sesión en minutos (por defecto 720 = 12 h). Ajustar a la política del hospital.
-AUTH_SESSION_TTL_MINUTES=480
-```
-
-Referencia de todas las variables:
-
-| Variable | Obligatoria | Descripción |
-| --- | --- | --- |
-| `TECHCONNECT_HTTP_PORT` | No (8080) | Puerto de `127.0.0.1` donde escucha el contenedor `web`. Cámbialo si el 8080 ya está ocupado en el servidor. |
-| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Sí | Credenciales de PostgreSQL. **Solo se aplican la primera vez** que se crea el volumen (ver [problemas comunes](#11-problemas-comunes)). |
-| `DATABASE_URL` | Sí | Cadena de conexión que usa la API. Si falta, la API usa SQLite dentro del contenedor y **se perderían los datos**. |
-| `AUTH_BOOTSTRAP_EMAIL` / `AUTH_BOOTSTRAP_PASSWORD` | Sí (primer arranque) | Crea el primer usuario administrador si no existe. |
-| `AUTH_BOOTSTRAP_FULL_NAME` | No | Nombre visible del administrador inicial. |
-| `AUTH_COOKIE_SECURE` | Sí en producción | `true`: la cookie de sesión solo viaja por HTTPS. |
-| `AUTH_SESSION_TTL_MINUTES` | No (720) | Caducidad de las sesiones. |
-| `AUTH_COOKIE_SAME_SITE` | No (`lax`) | No cambiar salvo indicación nuestra. |
-| `COMPOSE_FILE` | Solo con la opción 6A | `compose.yaml:compose.tls.yaml` añade el contenedor `tls` (HTTPS). |
-| `TECHCONNECT_TLS_DIR` | Solo con la opción 6A (`/etc/techconnect/tls`) | Directorio del servidor con `techconnect.crt` y `techconnect.key`. |
-
-`.env.docker` contiene secretos: no lo subas a git (ya está en `.gitignore`), no lo mandes por correo ni chat, y guarda las contraseñas en el gestor de contraseñas que use el hospital.
-
-### 4A. Construir en el propio servidor (con acceso a Internet o proxy)
-
-```bash
-cd /opt/techconnect
-docker compose --env-file .env.docker build
-```
-
-El primer build tarda varios minutos (sobre todo la compilación de Angular).
-
-### 4B. Servidor sin acceso a Internet: construir fuera y trasladar imágenes
-
-En un equipo con Internet y **la misma arquitectura** (x86_64), con el repositorio clonado también en un directorio llamado `techconnect` y en el mismo tag:
-
-```bash
-cd techconnect
-git checkout v1.0.0
-docker compose build
-docker pull postgres:17-alpine
-docker save techconnect-api:latest techconnect-web:latest postgres:17-alpine \
-  | gzip > techconnect-v1.0.0-images.tar.gz
-sha256sum techconnect-v1.0.0-images.tar.gz > techconnect-v1.0.0-images.tar.gz.sha256
-```
-
-Copia el `.tar.gz` y su `.sha256` al servidor por el canal que autorice Sistemas y cárgalo:
-
-```bash
-sha256sum -c techconnect-v1.0.0-images.tar.gz.sha256
-gunzip -c techconnect-v1.0.0-images.tar.gz | docker load
-```
-
-En el servidor también hace falta el repositorio (al menos `compose.yaml` y `docker/`) en `/opt/techconnect`, en el mismo tag, copiado como en la [sección 4.0](#40-copiar-el-código-al-servidor). A partir de aquí, arranca siempre con `--no-build` para que Compose no intente construir:
-
-```bash
-docker compose --env-file .env.docker up -d --no-build
-```
-
----
-
-## 5. Primer arranque
-
-```bash
-cd /opt/techconnect
-docker compose --env-file .env.docker up -d
-docker compose --env-file .env.docker ps
-```
-
-Los servicios deben aparecer como `running` y `db` y `api` como `(healthy)` (y `tls` también, si usas la [opción 6A](#6a-nginx-dentro-de-docker-recomendada)). El orden de arranque es automático: `db` → `api` (espera a que la base de datos esté sana) → `web` (espera a la API) → `tls`.
-
-Comprobaciones desde el propio servidor:
-
-```bash
-curl -s http://127.0.0.1:8080/healthz           # → ok          (Nginx interno)
-curl -s http://127.0.0.1:8080/api/health        # → {"status":"healthy"}  (la API responde)
-docker compose --env-file .env.docker logs --tail=50 api
-```
-
-Al arrancar, la API crea las tablas y el usuario administrador definido en `AUTH_BOOTSTRAP_*`.
-
-`/api/health` solo indica que la API está viva; no consulta la base de datos. Si la API no pudiera conectar con PostgreSQL, fallaría al arrancar (crea las tablas al inicio) y aparecería en bucle de reinicio en `docker compose ps`.
-
-### Probar desde tu PC con un túnel SSH
-
-Útil mientras los firewalls de red no dejan llegar a los puertos 80/443 del servidor (normalmente solo está abierto SSH). Abre el túnel desde tu PC (conectado a la VPN) y deja esa sesión abierta.
-
-Con HTTPS ya activo ([sección 6](#6-https)):
-
-```bash
-ssh -L 8443:127.0.0.1:443 <usuario>@<servidor>
-```
-
-Entra en `https://localhost:8443/`. El navegador avisará de que el certificado no coincide con `localhost` (o de que es autofirmado): acéptalo solo para esta prueba.
-
-Sin HTTPS todavía:
-
-```bash
-ssh -L 8080:127.0.0.1:8080 <usuario>@<servidor>
-```
-
-Entra en `http://localhost:8080/`. Como la conexión es HTTP, el login solo se mantiene con `AUTH_COOKIE_SECURE=false` en `.env.docker` (aplicar con `docker compose --env-file .env.docker up -d`). Vuelve a ponerlo a `true` en cuanto la web se sirva por HTTPS.
-
-> Usa siempre `--env-file .env.docker` en los comandos de Compose. Sin él, Compose no lee `TECHCONNECT_HTTP_PORT` y usa el puerto por defecto.
-
----
-
-## 6. HTTPS
-
-El contenedor `web` solo escucha en `127.0.0.1:8080`. Para que los usuarios entren por HTTPS con el certificado del hospital hay dos opciones:
-
-- **6A. Nginx dentro de Docker (recomendada en el hospital).** Un contenedor más (`tls`) publica los puertos 80 y 443 y termina HTTPS. No hay que instalar nada en el sistema: sirve aunque `dnf`/`apt` estén restringidos.
-- **6B. Nginx instalado en el servidor.** Útil si el servidor ya tiene un Nginx que sirve otras aplicaciones.
-
-Usa solo una de las dos: ambas necesitan los puertos 80 y 443 del servidor.
-
-### Certificado
-
-Pide a Sistemas el certificado del nombre DNS de la aplicación, emitido por la CA interna, en formato PEM: el certificado **con la cadena intermedia concatenada detrás** (`techconnect.crt`) y la clave privada (`techconnect.key`).
-
-Si prefieren que la clave no salga del servidor, genera tú la clave y la solicitud (CSR) y mándales solo el `.csr`:
-
-```bash
-sudo install -d -m 755 /etc/techconnect/tls
-cd /etc/techconnect/tls
-sudo openssl req -new -newkey rsa:2048 -nodes \
-  -keyout techconnect.key -out techconnect.csr \
-  -subj "/CN=techconnect.hospital.local" \
-  -addext "subjectAltName=DNS:techconnect.hospital.local"
-sudo chmod 600 techconnect.key
-```
-
-#### Certificado temporal autofirmado
-
-Mientras llega el certificado del hospital, puedes poner uno autofirmado para tener HTTPS ya (el navegador mostrará un aviso que hay que aceptar). Usa la IP y el nombre real del servidor:
-
-```bash
-sudo install -d -m 755 /etc/techconnect/tls
-cd /etc/techconnect/tls
+sudo install -d -m 755 /etc/techconnect/tls && cd /etc/techconnect/tls
 sudo openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-  -subj "/CN=<nombre-servidor>/O=TechConnect (certificado temporal autofirmado)" \
-  -addext "subjectAltName=IP:<ip-servidor>,DNS:<nombre-servidor>" \
+  -subj "/CN=HRCBIOMODELOS" -addext "subjectAltName=IP:10.196.58.23,DNS:HRCBIOMODELOS" \
   -keyout techconnect.key -out techconnect.crt
 sudo chmod 600 techconnect.key && sudo chmod 644 techconnect.crt
 ```
 
-### 6A. Nginx dentro de Docker (recomendada)
-
-Usa [compose.tls.yaml](../compose.tls.yaml) y [docker/nginx/tls.conf](../docker/nginx/tls.conf), que ya vienen en el repositorio:
-
-```text
- Usuarios ──HTTPS :443──▶ tls (Nginx, certificado) ──▶ web ──▶ api ──▶ db
-           HTTP :80 ────▶ tls → redirige a HTTPS
-```
-
-1. Coloca el certificado en `/etc/techconnect/tls/` con exactamente estos nombres (fuera de `/opt/techconnect`, para que no se pierda al actualizar):
-
-   ```bash
-   sudo install -d -m 755 /etc/techconnect/tls
-   sudo install -m 644 techconnect.crt /etc/techconnect/tls/techconnect.crt   # certificado + cadena intermedia
-   sudo install -m 600 techconnect.key /etc/techconnect/tls/techconnect.key
-   ```
-
-2. Activa el contenedor `tls` añadiendo a `.env.docker` (Compose lee `COMPOSE_FILE` del propio `--env-file`, así que **todos** los comandos de esta guía y `backup.sh` siguen funcionando igual):
-
-   ```bash
-   COMPOSE_FILE=compose.yaml:compose.tls.yaml
-   TECHCONNECT_TLS_DIR=/etc/techconnect/tls
-   AUTH_COOKIE_SECURE=true
-   ```
-
-3. Arranca y comprueba:
-
-   ```bash
-   cd /opt/techconnect
-   docker compose --env-file .env.docker up -d
-   docker compose --env-file .env.docker ps      # tls debe aparecer (healthy)
-   curl -s  http://127.0.0.1/healthz             # → ok
-   curl -sk https://127.0.0.1/api/health         # → {"status":"healthy"}
-   curl -sI http://127.0.0.1/es/ | grep -i location   # → https://127.0.0.1/es/
-   ```
-
-**Cambiar el certificado** (cuando llegue el del hospital o al renovarlo): sustituye los dos ficheros de `/etc/techconnect/tls/` y reinicia solo ese contenedor:
+**8. Construir y arrancar:**
 
 ```bash
-docker compose --env-file .env.docker restart tls
-openssl s_client -connect 127.0.0.1:443 -servername techconnect.hospital.local </dev/null 2>/dev/null \
-  | openssl x509 -noout -subject -issuer -enddate
+cd /opt/techconnect
+docker compose --env-file .env.docker up -d --build
+docker compose --env-file .env.docker ps
+curl -sk https://127.0.0.1/api/health
 ```
 
-Apunta la fecha de caducidad (`notAfter`) y pon un recordatorio para renovarlo antes.
-
-### 6B. Nginx instalado en el servidor
+**9. Firewall:**
 
 ```bash
-# Ubuntu/Debian
-sudo apt install nginx
-# RHEL/Rocky
-sudo dnf install nginx
-```
-
-En RHEL, `dnf` necesita que el servidor tenga una suscripción activa y acceso a los repositorios (directo o por el proxy configurado en `/etc/dnf/dnf.conf`). Si `dnf install` falla con `Cannot download repomd.xml` o `subscription-manager status` dice que el sistema "is not receiving updates", usa la [opción 6A](#6a-nginx-dentro-de-docker-recomendada) y pide igualmente a Sistemas que lo arreglen: sin `dnf` el servidor no recibe parches de seguridad. Si algún repositorio concreto falla (por ejemplo `docker-ce-stable`) y bloquea la instalación, se puede saltar puntualmente con `--disablerepo=docker-ce-stable`.
-
-Copia el certificado y la clave:
-
-```bash
-sudo mkdir -p /etc/nginx/ssl
-sudo cp techconnect.crt /etc/nginx/ssl/   # certificado + cadena intermedia concatenados
-sudo cp techconnect.key /etc/nginx/ssl/
-sudo chmod 600 /etc/nginx/ssl/techconnect.key
-```
-
-Crea el sitio (`/etc/nginx/sites-available/techconnect.conf` en Debian/Ubuntu, o `/etc/nginx/conf.d/techconnect.conf` en RHEL):
-
-```nginx
-server {
-    listen 80;
-    server_name techconnect.hospital.local;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    server_name techconnect.hospital.local;
-
-    ssl_certificate     /etc/nginx/ssl/techconnect.crt;
-    ssl_certificate_key /etc/nginx/ssl/techconnect.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    # Importaciones de Excel/ZIP desde Admin → Transferencia de datos
-    client_max_body_size 50m;
-
-    add_header X-Content-Type-Options nosniff always;
-    add_header X-Frame-Options DENY always;
-    add_header Referrer-Policy same-origin always;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        # Las importaciones grandes pueden tardar
-        proxy_read_timeout 300s;
-    }
-}
-```
-
-Actívalo y recarga:
-
-```bash
-# Solo Debian/Ubuntu:
-sudo ln -s /etc/nginx/sites-available/techconnect.conf /etc/nginx/sites-enabled/
-sudo rm -f /etc/nginx/sites-enabled/default
-
-sudo nginx -t && sudo systemctl reload nginx
-sudo systemctl enable nginx
-```
-
-En **RHEL/Rocky con SELinux activo**, Nginx no puede conectar con `127.0.0.1:8080` hasta que lo permitas:
-
-```bash
-sudo setsebool -P httpd_can_network_connect 1
-```
-
-### Firewall (ambas opciones)
-
-Abre 80 y 443 en el firewall local. Además, Sistemas tiene que permitirlos en los firewalls de red desde las redes de los usuarios (y desde la VPN si se va a usar desde fuera): si no, desde los PC no responde aunque en el servidor todo funcione.
-
-```bash
-# Ubuntu (ufw)
-sudo ufw allow 443/tcp && sudo ufw allow 80/tcp
-# RHEL (firewalld)
 sudo firewall-cmd --permanent --add-service=https --add-service=http && sudo firewall-cmd --reload
 ```
 
----
-
-## 7. Verificación final y primeros pasos
-
-Desde un PC de la red del hospital:
-
-- [ ] `https://techconnect.hospital.local/` redirige a `/es/` o `/en/` según el idioma del navegador, y el certificado aparece como válido (sin aviso).
-- [ ] `http://techconnect.hospital.local/` redirige a HTTPS.
-- [ ] El login funciona con el administrador inicial y, al recargar la página, **la sesión se mantiene** (si se pierde, revisa `AUTH_COOKIE_SECURE` y que estés entrando por HTTPS).
-- [ ] Se pueden crear y ver registros (paciente, tumor…).
-- [ ] *Admin → Transferencia de datos*: descargar la plantilla y la exportación funcionan; una importación de prueba de más de 1 MB no da error 413.
-- [ ] Desde otro equipo, los puertos 8080, 8000 y 5432 del servidor **no** responden.
-- [ ] Reinicia el servidor (`sudo reboot`) y comprueba que todo vuelve a arrancar solo (los servicios tienen `restart: unless-stopped`).
-- [ ] El backup automático está programado y has probado una restauración ([sección 8](#8-copias-de-seguridad)).
-
-### Después del primer login
-
-1. **Cambia de sitio las credenciales iniciales.** Cuando hayas comprobado que el administrador entra, borra `AUTH_BOOTSTRAP_PASSWORD` de `.env.docker` y recrea la API (`docker compose --env-file .env.docker up -d api`). Ten en cuenta que en cada arranque la API vuelve a dar permisos de administrador y a reactivar el usuario de `AUTH_BOOTSTRAP_EMAIL`. Si algún día hay que desactivar esa cuenta, quita también esa variable.
-2. **Crear usuarios.** La aplicación todavía no tiene pantalla de gestión de usuarios; se crean desde el servidor con este comando (pide los datos de forma interactiva y la contraseña no se muestra):
-
-   ```bash
-   cd /opt/techconnect
-   docker compose --env-file .env.docker exec -it api python -c '
-   import getpass
-   from sqlmodel import Session, select
-   from app.core.database import get_engine
-   from app.core.security import hash_password, normalize_email
-   from models import AuthUser
-   email = normalize_email(input("Email: "))
-   nombre = input("Nombre completo: ")
-   admin = input("¿Administrador? (s/N): ").strip().lower() == "s"
-   pwd = getpass.getpass("Contraseña: ")
-   with Session(get_engine()) as s:
-       if s.exec(select(AuthUser).where(AuthUser.email == email)).first():
-           raise SystemExit(f"Ya existe un usuario con email {email}")
-       s.add(AuthUser(email=email, password_hash=hash_password(pwd), full_name=nombre, is_active=True, is_admin=admin))
-       s.commit()
-   print("Usuario creado:", email)
-   '
-   ```
-
-   En la interfaz, los usuarios no administradores solo pueden consultar datos. Crear, editar e importar/exportar queda reservado a los administradores.
-
-3. **Cambiar la contraseña de un usuario** (por ejemplo, si la olvida):
-
-   ```bash
-   docker compose --env-file .env.docker exec -it api python -c '
-   import getpass
-   from sqlmodel import Session, select
-   from app.core.database import get_engine
-   from app.core.security import hash_password, normalize_email
-   from models import AuthUser
-   email = normalize_email(input("Email: "))
-   with Session(get_engine()) as s:
-       user = s.exec(select(AuthUser).where(AuthUser.email == email)).first()
-       if user is None:
-           raise SystemExit(f"No existe {email}")
-       user.password_hash = hash_password(getpass.getpass("Nueva contraseña: "))
-       s.add(user)
-       s.commit()
-   print("Contraseña actualizada:", email)
-   '
-   ```
-
-4. **Ver los usuarios** (tipo, si está activo y último acceso):
-
-   ```bash
-   docker compose --env-file .env.docker exec -T api python -c '
-   from sqlmodel import Session, select
-   from app.core.database import get_engine
-   from models import AuthUser
-   with Session(get_engine()) as s:
-       users = s.exec(select(AuthUser).order_by(AuthUser.email)).all()
-       print("%-35s %-28s %-14s %-9s %s" % ("EMAIL", "NOMBRE", "TIPO", "ESTADO", "ULTIMO ACCESO (UTC)"))
-       for u in users:
-           print("%-35s %-28s %-14s %-9s %s" % (
-               u.email, (u.full_name or "")[:28],
-               "administrador" if u.is_admin else "consulta",
-               "activo" if u.is_active else "INACTIVO",
-               u.last_login_at.strftime("%Y-%m-%d %H:%M") if u.last_login_at else "nunca"))
-       print("Total:", len(users))
-   '
-   ```
-
-5. **Dar de baja, reactivar o cambiar el tipo de un usuario.** Pide el email y luego, para cada dato, `s`, `n` o Enter para dejarlo como está:
-
-   ```bash
-   docker compose --env-file .env.docker exec -it api python -c '
-   from sqlmodel import Session, delete, select
-   from app.core.database import get_engine
-   from app.core.security import normalize_email
-   from models import AuthSession, AuthUser
-   email = normalize_email(input("Email: "))
-   with Session(get_engine()) as s:
-       user = s.exec(select(AuthUser).where(AuthUser.email == email)).first()
-       if user is None:
-           raise SystemExit(f"No existe {email}")
-       print("Ahora:", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
-       activo = input("¿Activo? (s/n, Enter = no cambiar): ").strip().lower()
-       admin = input("¿Administrador? (s/n, Enter = no cambiar): ").strip().lower()
-       if activo in ("s", "n"):
-           user.is_active = activo == "s"
-       if admin in ("s", "n"):
-           user.is_admin = admin == "s"
-       if not user.is_active:
-           s.exec(delete(AuthSession).where(AuthSession.user_id == user.id))
-       s.add(user)
-       s.commit()
-       print("Guardado:", email, "->", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
-   '
-   ```
-
-   - Al desactivar a alguien **se cierran también sus sesiones abiertas**: deja de poder usar la aplicación en ese momento. Su cuenta y su historial de accesos se conservan, y se puede reactivar más tarde.
-   - El cambio de tipo (administrador o consulta) se aplica en la siguiente acción del usuario, sin que tenga que volver a entrar.
-   - Mejor **desactivar que borrar**: no hay comando para borrar usuarios.
-   - La cuenta de `AUTH_BOOTSTRAP_EMAIL` se reactiva y vuelve a ser administradora en cada arranque de la API mientras esa variable siga en `.env.docker` (ver el punto 1).
-
-**Al gestionar usuarios, ten en cuenta:**
-
-- La aplicación no impone una longitud mínima de contraseña: usa contraseñas generadas de 12 caracteres o más.
-- Los usuarios no pueden cambiar su contraseña ni recuperarla desde la web: se hace con el comando del punto 3.
-- Envía la contraseña inicial por un canal distinto al del usuario (por ejemplo, el email por correo y la contraseña por teléfono).
-- La aplicación solo guarda el **último acceso** de cada usuario, no quién creó o modificó cada registro.
-
-### Lo que NUNCA se debe ejecutar en producción
-
-- `seed-db` (`docker compose exec api uv run --no-sync seed-db`): carga datos de demostración **y crea usuarios con contraseñas conocidas** (`admin@techconnect.local` / `techconnect-dev-password` y `viewer@techconnect.local` / `viewerpassword`). Si alguien lo ejecuta por error, borra o desactiva esos usuarios de inmediato.
-- `packages/api/create_viewer.py`: script de pruebas, crea un usuario con contraseña conocida.
-- Copiar el fichero `techconnect.db` del repositorio: es una base de datos SQLite de desarrollo.
-- `docker compose down -v`: la opción `-v` **borra el volumen con todos los datos**.
-
----
-
-## 8. Copias de seguridad
-
-Todos los datos están en PostgreSQL. Haz un volcado diario con `pg_dump` y copia el fichero **fuera del servidor**.
-
-Elige dónde guardar los volcados:
-
-- Con disco de datos montado en `/data` ([sección 3](#disco-de-datos-para-docker)): `/data/backups/techconnect`.
-- Sin disco de datos: `/var/backups/techconnect`.
-
-Los ejemplos usan `/data/backups/techconnect`; cámbialo en todos los comandos si usas la otra ruta.
-
-Script `/opt/techconnect/backup.sh`:
+**10. Copias de seguridad.** Crea `/opt/techconnect/backup.sh`:
 
 ```bash
 #!/usr/bin/env bash
@@ -734,211 +674,21 @@ echo "$(date -Is) OK $DEST/techconnect_$STAMP.dump"
 # rsync -a "$DEST/" backup@nas.hospital.local:/backups/techconnect/
 ```
 
-Prepara el directorio y el log (el log va en `/var/log`, donde un usuario normal no puede crear ficheros: si no lo creas antes, el cron falla sin avisar y **no se hace ningún backup**), ejecútalo una vez a mano y prográmalo:
+Prepara la carpeta y el log (si el log no existe antes, el `cron` falla sin avisar), pruébalo y prográmalo:
 
 ```bash
 chmod 700 /opt/techconnect/backup.sh
-sudo install -d -m 700 -o $USER -g $USER /data/backups/techconnect
-sudo install -m 600 -o $USER -g $USER /dev/null /var/log/techconnect-backup.log
-
+sudo install -d -m 700 -o marcos -g marcos /data/backups/techconnect
+sudo install -m 600 -o marcos -g marcos /dev/null /var/log/techconnect-backup.log
 /opt/techconnect/backup.sh | tee -a /var/log/techconnect-backup.log
-ls -l /data/backups/techconnect/        # permisos -rw------- y tamaño > 1 KB
-
-crontab -e
-# Añadir (todos los días a las 02:30):
-30 2 * * * /opt/techconnect/backup.sh >> /var/log/techconnect-backup.log 2>&1
+crontab -e   # añadir: 30 2 * * * /opt/techconnect/backup.sh >> /var/log/techconnect-backup.log 2>&1
 ```
 
-Al día siguiente comprueba que hay una línea `OK` nueva en `/var/log/techconnect-backup.log`.
+**11. Comprobar:**
 
-Los volcados contienen datos de pacientes: el directorio debe tener permisos restringidos y la copia externa tiene que cumplir la política de cifrado del hospital.
-
-### Probar que un backup se puede restaurar (sin tocar producción)
-
-Hazlo **al menos una vez antes de dar el sistema por terminado** (un backup que nunca se ha restaurado no es un backup). Se restaura en una base temporal `restore_test`, se compara con la real y se borra; la aplicación sigue funcionando mientras tanto:
-
-```bash
-cd /opt/techconnect
-LAST=$(ls -t /data/backups/techconnect/techconnect_*.dump | head -1)
-DB="docker compose --env-file .env.docker exec -T db"
-
-$DB sh -c 'createdb -U "$POSTGRES_USER" restore_test'
-$DB sh -c 'pg_restore -U "$POSTGRES_USER" -d restore_test --no-owner' < "$LAST"
-
-# Las dos líneas de cada consulta deben coincidir (temporal / producción)
-for d in restore_test techconnect; do
-  $DB sh -c "psql -U \"\$POSTGRES_USER\" -d $d -tAc \"select count(*) from information_schema.tables where table_schema = 'public'\"" </dev/null
-done
-for d in restore_test techconnect; do
-  $DB sh -c "psql -U \"\$POSTGRES_USER\" -d $d -tAc 'select count(*) from patient'" </dev/null
-done
-
-$DB sh -c 'dropdb -U "$POSTGRES_USER" restore_test' </dev/null
-```
-
-> `docker compose exec -T` lee la entrada estándar. Si lanzas estos comandos dentro de un script que se ejecuta con `bash -s` o con una tubería, añade `</dev/null` a cada `exec` que no reciba un fichero; si no, el primer `exec` se come el resto del script.
-
-### Restaurar un backup sobre producción
-
-Solo en caso de pérdida o corrupción de datos. **Sustituye** el contenido actual de la base de datos por el del volcado:
-
-```bash
-cd /opt/techconnect
-docker compose --env-file .env.docker stop web api
-docker compose --env-file .env.docker exec -T db \
-  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner' \
-  < /data/backups/techconnect/techconnect_AAAA-MM-DD_HHMM.dump
-docker compose --env-file .env.docker start api web
-```
-
-Como complemento (no sustituto), un administrador puede descargar el dataset completo en Excel o CSV desde *Admin → Transferencia de datos*.
-
----
-
-## 9. Actualizar a una nueva versión
-
-1. **Avisa a los usuarios** de la ventana de mantenimiento (unos minutos sin servicio).
-2. **Haz un backup manual** justo antes:
-
-   ```bash
-   /opt/techconnect/backup.sh
-   ```
-
-3. Anota la versión actual para poder volver atrás: `git describe --tags`, o `cat /opt/techconnect/VERSION` si se copió sin git.
-4. Actualiza el código y reconstruye.
-
-   Con git en el servidor (opción A de la [sección 4.0](#40-copiar-el-código-al-servidor)):
-
-   ```bash
-   cd /opt/techconnect
-   git fetch --tags
-   git checkout v1.1.0
-   docker compose --env-file .env.docker up -d --build
-   docker compose --env-file .env.docker ps
-   ```
-
-   Sin git (opción B): genera y copia `techconnect-v1.1.0.tar.gz` como en la sección 4.0, guarda la versión actual aparte y sustituye el código **conservando `.env.docker`**:
-
-   ```bash
-   cd /opt
-   sudo mv techconnect techconnect-v1.0.0                 # versión anterior, para el rollback
-   sudo tar xzf /tmp/techconnect-v1.1.0.tar.gz -C /opt
-   sudo cp -p techconnect-v1.0.0/.env.docker techconnect/
-   sudo cp -p techconnect-v1.0.0/backup.sh techconnect/   # si el script de backup vive aquí
-   echo v1.1.0 | sudo tee techconnect/VERSION
-   sudo chown -R $USER:$USER /opt/techconnect
-   cd /opt/techconnect
-   docker compose --env-file .env.docker up -d --build --force-recreate
-   docker compose --env-file .env.docker ps
-   ```
-
-   El directorio nuevo se sigue llamando `techconnect`, así que Compose reutiliza el mismo volumen de datos. `--force-recreate` es necesario: los contenedores cuya configuración no ha cambiado (por ejemplo `tls`) no se recrearían y seguirían usando los ficheros montados desde el directorio antiguo.
-
-   Sin Internet: carga las imágenes nuevas como en la [sección 4B](#4b-servidor-sin-acceso-a-internet-construir-fuera-y-trasladar-imágenes) y usa `--no-build`.
-
-5. Repite las comprobaciones de la [sección 7](#7-verificación-final-y-primeros-pasos).
-6. Limpia imágenes antiguas cuando todo funcione: `docker image prune`.
-
-### Cambios en la base de datos: leer antes de cada actualización
-
-La API solo **crea tablas nuevas** al arrancar; **no modifica tablas existentes** (no añade ni cambia columnas). Si una versión nueva cambia columnas de una tabla existente, la aplicación fallará con errores de base de datos hasta aplicar el cambio a mano. Por eso:
-
-- Antes de actualizar, pregúntanos si la versión incluye cambios de esquema. Puedes comprobarlo tú misma con `git diff v1.0.0 v1.1.0 -- packages/schemas/models/`.
-- Si los hay, te pasaremos el SQL a aplicar y se ejecutará después del backup:
-
-  ```bash
-  docker compose --env-file .env.docker exec -T db \
-    sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < cambios.sql
-  ```
-
-### Volver atrás (rollback)
-
-Con git:
-
-```bash
-cd /opt/techconnect
-git checkout v1.0.0     # versión anterior
-docker compose --env-file .env.docker up -d --build
-```
-
-Sin git (se conservó la versión anterior en `/opt/techconnect-v1.0.0`):
-
-```bash
-cd /opt
-sudo mv techconnect techconnect-v1.1.0-fallida
-sudo mv techconnect-v1.0.0 techconnect
-cd /opt/techconnect
-docker compose --env-file .env.docker up -d --build
-```
-
-Si la versión nueva había modificado la base de datos, restaura además el backup previo a la actualización ([sección 8](#restaurar-un-backup-sobre-producción)).
-
----
-
-## 10. Operación diaria
-
-| Tarea | Comando (desde `/opt/techconnect`) |
-| --- | --- |
-| Estado de los servicios | `docker compose --env-file .env.docker ps` |
-| Logs en directo | `docker compose --env-file .env.docker logs -f` |
-| Logs de un servicio | `docker compose --env-file .env.docker logs --tail=200 api` |
-| Reiniciar la API | `docker compose --env-file .env.docker restart api` |
-| Aplicar cambios de `.env.docker` | `docker compose --env-file .env.docker up -d` (`restart` **no** relee el fichero) |
-| Parar todo (conserva datos) | `docker compose --env-file .env.docker down` |
-| Arrancar todo | `docker compose --env-file .env.docker up -d` |
-| Espacio en disco de Docker | `docker system df` |
-| Consola de PostgreSQL | `docker compose --env-file .env.docker exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` |
-
-Monitorización mínima recomendada: que el sistema de monitorización del hospital (Zabbix, Nagios, etc.) compruebe cada pocos minutos `https://techconnect.hospital.local/api/health` (debe devolver HTTP 200) y el espacio libre en disco.
-
----
-
-## 11. Problemas comunes
-
-| Síntoma | Causa probable | Solución |
-| --- | --- | --- |
-| `413 Request Entity Too Large` al importar | Falta `client_max_body_size` en el Nginx del host (el interno y el contenedor `tls` ya admiten 50 MB) | Revisar la configuración de la [sección 6B](#6b-nginx-instalado-en-el-servidor) |
-| El login parece funcionar, pero vuelve a la pantalla de login | `AUTH_COOKIE_SECURE=true` y se está entrando por HTTP | Entrar por `https://`; comprobar la redirección 80 → 443 |
-| `502 Bad Gateway` | La API o `web` no están levantados o no están sanos | `docker compose ps` y `docker compose logs api` |
-| `502` en RHEL con los contenedores sanos | SELinux bloquea a Nginx (opción 6B) | `sudo setsebool -P httpd_can_network_connect 1` |
-| `tls` no arranca o se reinicia en bucle | Falta el certificado o tiene otro nombre en `TECHCONNECT_TLS_DIR` | `docker compose --env-file .env.docker logs tls`; deben existir `techconnect.crt` y `techconnect.key` |
-| `bind: address already in use` en los puertos 80/443 | Otro servicio (por ejemplo un Nginx o Apache del servidor) ya los usa | Usar una sola opción de la [sección 6](#6-https); `sudo ss -tlnp \| grep -E ':(80\|443) '` muestra quién los ocupa |
-| Desde los PC no carga, pero en el servidor `curl -k https://127.0.0.1/` funciona | Los firewalls de red no permiten 80/443 hacia el servidor | Pedirlo a Sistemas; mientras, usar un [túnel SSH](#probar-desde-tu-pc-con-un-túnel-ssh) |
-| `api` en bucle de reinicio con `password authentication failed` | Se cambió `POSTGRES_PASSWORD` después de crear el volumen (Postgres solo la aplica la primera vez) | Volver a poner la contraseña original, o cambiarla dentro de Postgres: `ALTER USER techconnect PASSWORD '...';` y actualizar `DATABASE_URL` |
-| Los datos "desaparecen" tras redesplegar | Se ha usado otro directorio (otro nombre de proyecto, otro volumen) o se ejecutó `down -v` | Comprobar `docker volume ls`; restaurar el último backup |
-| Falta `DATABASE_URL` y la API arranca igual | La API usa SQLite dentro del contenedor | Corregir `.env.docker`; nunca operar así en producción |
-| `npm ci` / `uv sync` fallan en el build con errores de certificado | Proxy con inspección TLS | Excepción en el proxy o construir fuera ([sección 4B](#4b-servidor-sin-acceso-a-internet-construir-fuera-y-trasladar-imágenes)) |
-| `docker pull` o el build fallan con `403 Forbidden` y la cabecera `X-Squid-Error: ERR_ACCESS_DENIED` | El proxy no permite ese dominio | Pedir a Sistemas que lo autorice (lista de dominios en la [sección 2](#2-antes-de-empezar-qué-pedir-a-sistemas-del-hospital)). Para ver cuál falla: `curl -sI -x http://<proxy>:<puerto> https://<dominio>/` |
-| `docker pull` funciona pero `docker compose build` falla con `failed to fetch anonymous token … lookup auth.docker.io … server misbehaving` | La shell que lanza el build no tiene `HTTPS_PROXY` (el token lo pide el cliente, no el demonio) | Configurar `/etc/profile.d/docker-proxy.sh` y los ficheros de systemd de la [sección 3](#si-el-hospital-usa-proxy-de-salida), y volver a entrar en la sesión |
-| `npm ci` o `uv sync` fallan en el build con `ENOTFOUND` / `Name or service not known` | Falta `~/.docker/config.json` con el proxy, o se ha creado para otro usuario | Crearlo para el usuario que lanza el build ([sección 3](#si-el-hospital-usa-proxy-de-salida)) |
-| `bind: address already in use` al arrancar | El puerto 8080 ya lo usa otro servicio del servidor | Cambiar `TECHCONNECT_HTTP_PORT` y el `proxy_pass` del Nginx del host |
-| El build de `web` se corta sin error claro | Falta de memoria al compilar Angular | Más RAM/swap en el servidor o construir fuera |
-
----
-
-## 12. Resumen de seguridad
-
-- Solo 443 (y 80 para redirigir) abiertos a los usuarios; 5432, 8000 y 8080 nunca expuestos.
-- HTTPS con certificado del hospital y `AUTH_COOKIE_SECURE=true`.
-- `.env.docker` con permisos `600`; contraseñas generadas aleatoriamente y guardadas en el gestor del hospital.
-- Credenciales iniciales retiradas de `.env.docker` después del primer login.
-- Nada de datos de demostración (`seed-db`) ni usuarios de prueba.
-- Backups diarios, copiados fuera del servidor, con permisos restringidos y restauración probada.
-- Versiones desplegadas siempre desde un tag de git, con backup antes de cada actualización.
-- Sistema operativo y Docker actualizados con los parches de seguridad según la política del hospital.
-
----
-
-## 13. Datos del despliegue (rellenar)
-
-Para cada servidor, lleva un registro aparte con estos datos, lo que se ha cambiado en el sistema y el historial de versiones. Ejemplo real: [despliegue-hrcbiomodelos.md](despliegue-hrcbiomodelos.md) (Hospital Ramón y Cajal).
-
-| Dato | Valor |
-| --- | --- |
-| Servidor (nombre / IP) | |
-| URL de la aplicación | |
-| Versión (tag) desplegada | |
-| Fecha del despliegue | |
-| Ubicación de los backups externos | |
-| Contacto de Sistemas del hospital | |
-| Contacto técnico de in2ai | |
+- La web carga por `https://` y `http://` redirige a `https://`.
+- Se puede entrar con el administrador inicial y, al recargar, la sesión se mantiene.
+- Se pueden crear y ver registros, y funciona *Admin → Transferencia de datos*.
+- Desde otro equipo, los puertos 8080, 8000 y 5432 **no** responden.
+- Tras `sudo reboot`, todo vuelve a arrancar solo.
+- Una copia de seguridad se puede recuperar ([sección 6](#6-copias-de-seguridad)).

@@ -2,7 +2,7 @@
 
 This repository includes a production-oriented Docker Compose stack for a VPS with multiple services.
 
-For the hospital's internal servers (outbound proxy, no Let's Encrypt, internal CA certificates, backups and patient-data requirements), follow the Spanish guide [despliegue-produccion-hospital.md](despliegue-produccion-hospital.md) instead.
+For the hospital deployment (internal server behind an outbound proxy, hospital CA certificate, backups and patient-data requirements), see the Spanish document [despliegue-produccion-hospital.md](despliegue-produccion-hospital.md) instead.
 
 ## Services
 

@@ -273,7 +273,7 @@ The web container is published on `127.0.0.1:${TECHCONNECT_HTTP_PORT}` so a host
 
 See [docs/docker-compose-deployment.md](docs/docker-compose-deployment.md) for setup and operations on a public VPS.
 
-For production on the hospital's internal servers (outbound proxy, internal TLS certificates, backups, upgrades), follow [docs/despliegue-produccion-hospital.md](docs/despliegue-produccion-hospital.md).
+The production deployment at Hospital Ramón y Cajal (server HRCBIOMODELOS: access, users, backups, upgrades, certificate and how the server was set up) is documented in Spanish in [docs/despliegue-produccion-hospital.md](docs/despliegue-produccion-hospital.md).
 
 ## Development Workflow
 
