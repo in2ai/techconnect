@@ -626,6 +626,66 @@ Desde un PC de la red del hospital:
    '
    ```
 
+4. **Ver los usuarios** (tipo, si está activo y último acceso):
+
+   ```bash
+   docker compose --env-file .env.docker exec -T api python -c '
+   from sqlmodel import Session, select
+   from app.core.database import get_engine
+   from models import AuthUser
+   with Session(get_engine()) as s:
+       users = s.exec(select(AuthUser).order_by(AuthUser.email)).all()
+       print("%-35s %-28s %-14s %-9s %s" % ("EMAIL", "NOMBRE", "TIPO", "ESTADO", "ULTIMO ACCESO (UTC)"))
+       for u in users:
+           print("%-35s %-28s %-14s %-9s %s" % (
+               u.email, (u.full_name or "")[:28],
+               "administrador" if u.is_admin else "consulta",
+               "activo" if u.is_active else "INACTIVO",
+               u.last_login_at.strftime("%Y-%m-%d %H:%M") if u.last_login_at else "nunca"))
+       print("Total:", len(users))
+   '
+   ```
+
+5. **Dar de baja, reactivar o cambiar el tipo de un usuario.** Pide el email y luego, para cada dato, `s`, `n` o Enter para dejarlo como está:
+
+   ```bash
+   docker compose --env-file .env.docker exec -it api python -c '
+   from sqlmodel import Session, delete, select
+   from app.core.database import get_engine
+   from app.core.security import normalize_email
+   from models import AuthSession, AuthUser
+   email = normalize_email(input("Email: "))
+   with Session(get_engine()) as s:
+       user = s.exec(select(AuthUser).where(AuthUser.email == email)).first()
+       if user is None:
+           raise SystemExit(f"No existe {email}")
+       print("Ahora:", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
+       activo = input("¿Activo? (s/n, Enter = no cambiar): ").strip().lower()
+       admin = input("¿Administrador? (s/n, Enter = no cambiar): ").strip().lower()
+       if activo in ("s", "n"):
+           user.is_active = activo == "s"
+       if admin in ("s", "n"):
+           user.is_admin = admin == "s"
+       if not user.is_active:
+           s.exec(delete(AuthSession).where(AuthSession.user_id == user.id))
+       s.add(user)
+       s.commit()
+       print("Guardado:", email, "->", "activo" if user.is_active else "INACTIVO", "/", "administrador" if user.is_admin else "consulta")
+   '
+   ```
+
+   - Al desactivar a alguien **se cierran también sus sesiones abiertas**: deja de poder usar la aplicación en ese momento. Su cuenta y su historial de accesos se conservan, y se puede reactivar más tarde.
+   - El cambio de tipo (administrador o consulta) se aplica en la siguiente acción del usuario, sin que tenga que volver a entrar.
+   - Mejor **desactivar que borrar**: no hay comando para borrar usuarios.
+   - La cuenta de `AUTH_BOOTSTRAP_EMAIL` se reactiva y vuelve a ser administradora en cada arranque de la API mientras esa variable siga en `.env.docker` (ver el punto 1).
+
+**Al gestionar usuarios, ten en cuenta:**
+
+- La aplicación no impone una longitud mínima de contraseña: usa contraseñas generadas de 12 caracteres o más.
+- Los usuarios no pueden cambiar su contraseña ni recuperarla desde la web: se hace con el comando del punto 3.
+- Envía la contraseña inicial por un canal distinto al del usuario (por ejemplo, el email por correo y la contraseña por teléfono).
+- La aplicación solo guarda el **último acceso** de cada usuario, no quién creó o modificó cada registro.
+
 ### Lo que NUNCA se debe ejecutar en producción
 
 - `seed-db` (`docker compose exec api uv run --no-sync seed-db`): carga datos de demostración **y crea usuarios con contraseñas conocidas** (`admin@techconnect.local` / `techconnect-dev-password` y `viewer@techconnect.local` / `viewerpassword`). Si alguien lo ejecuta por error, borra o desactiva esos usuarios de inmediato.
