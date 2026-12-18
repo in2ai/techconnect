@@ -112,6 +112,7 @@ Todas desde `/opt/techconnect`:
 | Arrancar todo | `docker compose --env-file .env.docker up -d` |
 | Hacer una copia de seguridad ahora | `/opt/techconnect/backup.sh` |
 | Ver las copias guardadas | `ls -lh /data/backups/techconnect` |
+| Descargar una copia al PC | [Sección 6](#6-copias-de-seguridad) |
 | Ver si las copias nocturnas fueron bien | `tail /var/log/techconnect-backup.log` (una línea `OK` por noche) |
 | Ver el espacio en disco | `df -h / /data` y `docker system df` |
 
@@ -263,6 +264,27 @@ Ahora mismo las copias solo están en el propio servidor (en el disco de datos).
 tail -5 /var/log/techconnect-backup.log
 ls -lh /data/backups/techconnect | tail -5
 ```
+
+**Descargar una copia a tu ordenador.** Con la VPN conectada, desde PowerShell en tu PC (no dentro del servidor). Para ver las copias disponibles (las más recientes, al final):
+
+```powershell
+ssh marcos@10.196.58.23 "ls -lh /data/backups/techconnect | tail -5"
+```
+
+Para descargar una concreta a la carpeta de Descargas (cambia el nombre por el del fichero):
+
+```powershell
+scp marcos@10.196.58.23:/data/backups/techconnect/techconnect_AAAA-MM-DD_HHMM.dump "$env:USERPROFILE\Downloads\"
+```
+
+O directamente la más reciente:
+
+```powershell
+$f = ssh marcos@10.196.58.23 "ls -t /data/backups/techconnect/techconnect_*.dump | head -1"; scp "marcos@10.196.58.23:$f" "$env:USERPROFILE\Downloads\"
+```
+
+- El fichero es una copia de PostgreSQL (`.dump`): no se abre con un editor ni con Excel, se restaura con `pg_restore`. Para ver los datos en Excel es más fácil descargarlos desde *Admin → Transferencia de datos*.
+- **Contiene datos de pacientes**: guárdalo solo en un disco cifrado (por ejemplo, con BitLocker), no lo subas a la nube ni lo envíes por correo, y bórralo cuando ya no haga falta. No sustituye a la copia fuera del servidor que está [pendiente](#11-pendiente).
 
 **Probar que una copia se puede recuperar**, sin tocar producción: se restaura en una base temporal, se compara con la real y se borra. Conviene hacerlo de vez en cuando (la última prueba fue el 2026-11-19).
 
